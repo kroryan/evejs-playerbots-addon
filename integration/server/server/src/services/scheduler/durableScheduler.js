@@ -24,6 +24,9 @@ const DEFAULT_MAX_STARTUP_RESTART_ATTEMPTS = 3;
 // Playerbots: a step spends most of its slot waiting (saves, round trips), so
 // 64 slots run ~4x the steps of 16 at little CPU cost.
 const DEFAULT_MAX_CONCURRENT_DISPATCH = 64;
+const DEFAULT_MAX_PENDING = 2048;
+const MIN_MAX_PENDING = 64;
+const MAX_MAX_PENDING = 8192;
 const DEFAULT_LEASE_RENEW_INTERVAL_MS = 10_000;
 // Three flush attempts can each spend two SQLite busy-timeout windows
 // journaling and applying the write. Reserve this much time for execution
@@ -124,9 +127,16 @@ function createDurableScheduler(options = {}) {
 
   // Urgent jobs (playerbots near a player, payload.urgent) go first and may
   // use the worker's extra urgent slots beyond the cap.
-  const urgentExtraSlots = Math.max(0, Math.min(64, Math.trunc(Number(process.env.EVEJS_SCHEDULER_URGENT_EXTRA_SLOTS)) || 8));
+  const urgentExtraSlots = (() => {
+    const raw = process.env.EVEJS_SCHEDULER_URGENT_EXTRA_SLOTS;
+    const parsed = raw === undefined || raw === null || String(raw).trim() === ""
+      ? Number.NaN
+      : Math.trunc(Number(raw));
+    return Number.isFinite(parsed) ? Math.max(0, Math.min(64, parsed)) : 8;
+  })();
   function drainDispatchQueue() {
-    while (activeDispatches.size < maxConcurrentDispatch + urgentExtraSlots && dispatchQueue.size > 0) {
+    if (closing) return;
+    while (!closing && activeDispatches.size < maxConcurrentDispatch + urgentExtraSlots && dispatchQueue.size > 0) {
       const room = activeDispatches.size < maxConcurrentDispatch;
       let next = null;
       let fallback = null;
@@ -207,8 +217,9 @@ function createDurableScheduler(options = {}) {
   }
 
   // Inline while nothing waits and the turn's budget lasts; otherwise in order
-  // in a following turn.
-  function enterHandler(invoke) {
+  // in a following turn. Urgent jobs jump ahead of non-urgent queued entries
+  // while preserving FIFO order among urgent entries.
+  function enterHandler(invoke, urgent = false) {
     if (entryQueue.length === 0 && entryTurnSpentMs < entryBudget()) {
       try {
         return runEntry(invoke);
@@ -218,7 +229,14 @@ function createDurableScheduler(options = {}) {
     }
     deferredEntries += 1;
     return new Promise((resolve, reject) => {
-      entryQueue.push({ invoke, reject, resolve });
+      const item = { invoke, reject, resolve, urgent: urgent === true };
+      if (item.urgent) {
+        const insertAt = entryQueue.findIndex((queued) => !queued.urgent);
+        if (insertAt === -1) entryQueue.push(item);
+        else entryQueue.splice(insertAt, 0, item);
+      } else {
+        entryQueue.push(item);
+      }
       armEntryPump();
     });
   }
@@ -274,11 +292,20 @@ function createDurableScheduler(options = {}) {
     if (typeof restartTimer.unref === "function") restartTimer.unref();
   }
 
+  const configuredMaxPending = Math.max(
+    MIN_MAX_PENDING,
+    Math.min(
+      MAX_MAX_PENDING,
+      positiveInteger(process.env.EVEJS_SCHEDULER_MAX_PENDING, DEFAULT_MAX_PENDING),
+    ),
+  );
+  const maxPending = positiveInteger(options.maxPending, configuredMaxPending);
+
   const client = orderedProcessClientFactory({
     authorityName: "scheduler",
     workerPath: path.join(__dirname, "durableSchedulerProcess.worker.js"),
     env: childEnvironment,
-    maxPending: options.maxPending || 256,
+    maxPending,
     requestTimeoutMs,
     startupTimeoutMs: positiveInteger(
       options.startupTimeoutMs,
@@ -471,7 +498,7 @@ function createDurableScheduler(options = {}) {
           jobID: String(job.jobID),
           payload: job.payload,
           type: String(job.type),
-        })));
+        })), Boolean(job && job.payload && job.payload.urgent === true));
         await call("ack", {
           jobID: job.jobID,
           leaseToken: job.leaseToken,
@@ -556,8 +583,9 @@ function createDurableScheduler(options = {}) {
     pauseDispatch() { return call("pauseDispatch", {}); },
     shutdown() {
       if (shutdownPromise) return shutdownPromise;
-      drainEntries();
       closing = true;
+      dispatchQueue.clear();
+      drainEntries();
       desiredRunning = false;
       state = "closing";
       clearRestartTimer();

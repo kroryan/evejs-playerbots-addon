@@ -330,6 +330,153 @@ const {
   refreshWeaponCycleRuntimeState,
 } = require("../weaponCycleBoundary");
 
+function hoistLazyRequire(moduleId) {
+  let cached;
+  return () => (cached !== undefined ? cached : (cached = lazyRequire(moduleId)));
+}
+
+const getIncursionSystemEffects = hoistLazyRequire("../services/incursion/incursionSystemEffects");
+const getSiteHazardOutcomes = hoistLazyRequire("../services/dungeon/siteHazardOutcomes");
+const getEventWorldRuntime = hoistLazyRequire("../services/seasons/eventWorldRuntime");
+const getEventHooks = hoistLazyRequire("../services/seasons/eventHooks");
+const getCrimewatchState = hoistLazyRequire("../services/security/crimewatchState");
+const getNpcService = hoistLazyRequire("./npc");
+const getBountyRuntime = hoistLazyRequire("../services/bounty/bountyRuntime");
+const getMiningRuntime = hoistLazyRequire("../services/mining/miningRuntime");
+const getDroneRuntime = hoistLazyRequire("../services/drone/droneRuntime");
+const getFighterRuntime = hoistLazyRequire("../services/fighter/fighterRuntime");
+const getHackingMgrService = hoistLazyRequire("../services/exploration/hackingMgrService");
+const getWormholeRuntime = hoistLazyRequire("../services/exploration/wormholes/wormholeRuntime");
+const getBreacherPods = hoistLazyRequire("./combat/breacherPods");
+const getEssFieldRuntime = hoistLazyRequire("../services/dynamic/essFieldRuntime");
+const getStarbaseRepairRuntime = hoistLazyRequire("../services/starbase/starbaseRepairRuntime");
+const getTransitions = hoistLazyRequire("./transitions");
+const getTowGameObjectiveRuntime = hoistLazyRequire("../services/spaceComponents/towGameObjectiveRuntime");
+const getPvpFilamentQueueRuntime = hoistLazyRequire("../services/activity/pvpFilamentQueueRuntime");
+const getVoidReplayRuntime = hoistLazyRequire("../services/activity/voidReplayRuntime");
+const getBeltRatRuntime = hoistLazyRequire("./npc/beltRatRuntime");
+const getSafeLogoffRuntime = hoistLazyRequire("../services/ship/safeLogoffRuntime");
+
+let cachedOrdinaryLogoff;
+function getOrdinaryLogoff() {
+  return cachedOrdinaryLogoff !== undefined
+    ? cachedOrdinaryLogoff
+    : (cachedOrdinaryLogoff = require("../ordinaryLogoff"));
+}
+
+let cachedUnobservedScenePolicy;
+function getUnobservedScenePolicy() {
+  return cachedUnobservedScenePolicy !== undefined
+    ? cachedUnobservedScenePolicy
+    : (cachedUnobservedScenePolicy = require("../../../services/playerbots/playerBotUnobservedScenePolicy"));
+}
+
+const superweaponCallbacksByScene = new WeakMap();
+function getSuperweaponCallbacks(scene) {
+  if (!scene || typeof scene !== "object") {
+    return buildSuperweaponRuntimeCallbacks(scene, 0);
+  }
+  let cached = superweaponCallbacksByScene.get(scene);
+  if (!cached) {
+    cached = buildSuperweaponRuntimeCallbacks(scene, 0);
+    superweaponCallbacksByScene.set(scene, cached);
+  }
+  return cached;
+}
+
+const tractorBeamCallbacksByScene = new WeakMap();
+function getTractorBeamCallbacks(scene) {
+  if (!scene || typeof scene !== "object") {
+    return buildTractorBeamRuntimeCallbacks(scene);
+  }
+  let cached = tractorBeamCallbacksByScene.get(scene);
+  if (!cached) {
+    cached = buildTractorBeamRuntimeCallbacks(scene);
+    tractorBeamCallbacksByScene.set(scene, cached);
+  }
+  return cached;
+}
+
+function scanEntitySubsystemFlags(scene) {
+  if (!scene || !(scene.dynamicEntities instanceof Map)) {
+    return {
+      hasSurveyProbe: true,
+      hasSuperweapon: true,
+      hasTractorBeam: true,
+      hasDeployable: true,
+    };
+  }
+  const probePredicate =
+    surveyProbeRuntime && typeof surveyProbeRuntime.isSurveyProbeType === "function"
+      ? surveyProbeRuntime.isSurveyProbeType
+      : null;
+  let hasSurveyProbe = !probePredicate;
+  let hasSuperweapon = false;
+  let hasTractorBeam = false;
+  let hasDeployable = false;
+
+  for (const entity of scene.dynamicEntities.values()) {
+    if (!entity) {
+      continue;
+    }
+    if (!hasDeployable && entity.kind === "deployable") {
+      hasDeployable = true;
+    }
+    if (!hasSurveyProbe && probePredicate(entity) !== false) {
+      hasSurveyProbe = true;
+    }
+    if (
+      (!hasSuperweapon || !hasTractorBeam) &&
+      entity.activeModuleEffects instanceof Map &&
+      entity.activeModuleEffects.size > 0
+    ) {
+      for (const effectState of entity.activeModuleEffects.values()) {
+        if (!effectState) {
+          continue;
+        }
+        if (effectState.superweaponEffect === true) {
+          hasSuperweapon = true;
+        }
+        if (effectState.tractorBeamEffect === true) {
+          hasTractorBeam = true;
+        }
+        if (hasSuperweapon && hasTractorBeam) {
+          break;
+        }
+      }
+    }
+    if (hasSurveyProbe && hasSuperweapon && hasTractorBeam && hasDeployable) {
+      break;
+    }
+  }
+
+  if (!hasSuperweapon && typeof getControlledStaticStructureDogmaHosts === "function") {
+    const controlledHosts = getControlledStaticStructureDogmaHosts(scene);
+    if (controlledHosts) {
+      for (const host of controlledHosts) {
+        if (host && host.activeModuleEffects instanceof Map && host.activeModuleEffects.size > 0) {
+          for (const effectState of host.activeModuleEffects.values()) {
+            if (effectState && effectState.superweaponEffect === true) {
+              hasSuperweapon = true;
+              break;
+            }
+          }
+        }
+        if (hasSuperweapon) {
+          break;
+        }
+      }
+    }
+  }
+
+  return {
+    hasSurveyProbe,
+    hasSuperweapon,
+    hasTractorBeam,
+    hasDeployable,
+  };
+}
+
 module.exports = {
 
 // Queued warp admission runs before the normal gameplay recharge pass. If it
@@ -375,11 +522,11 @@ settlePassiveCapacitorForTick(entity) {
 tick(wallclockNow) {
     // Playerbots add-on: a system with no human pilot in space refreshes
     // incursion system effects on a slower cadence.
-    if (require("../../../services/playerbots/playerBotUnobservedScenePolicy").shouldRefreshSystemEffects(this)) {
-      lazyRequire("../services/incursion/incursionSystemEffects").refreshScene(this);
+    if (getUnobservedScenePolicy().shouldRefreshSystemEffects(this)) {
+      getIncursionSystemEffects().refreshScene(this);
     }
     try {
-      lazyRequire("../services/dungeon/siteHazardOutcomes").recoverForScene(this);
+      getSiteHazardOutcomes().recoverForScene(this);
     } catch (error) {
       log.warn(`[SpaceRuntime] Holding scene ${this.sceneKey} for hazard health recovery: ${error.message}`);
       return { blocked: true, errorMsg: "SITE_HAZARD_HEALTH_PENDING" };
@@ -446,19 +593,19 @@ tick(wallclockNow) {
     // The event world and Campaign Trail ticks each sit in their own try, so
     // a throw in one never skips the other or the rest of the tick.
     try {
-      const eventWorldRuntime = lazyRequire("../services/seasons/eventWorldRuntime");
+      const eventWorldRuntime = getEventWorldRuntime();
       eventWorldRuntime.tickScene(this);
     } catch (error) {
       log.warn(`[SpaceRuntime] Event world tick failed for system=${this.systemID}: ${error.message}`);
     }
     try {
-      const eventHooks = lazyRequire("../services/seasons/eventHooks");
+      const eventHooks = getEventHooks();
       eventHooks.trail.tickScene(this, now);
     } catch (error) {
       log.warn(`[SpaceRuntime] Campaign Trail tick failed for system=${this.systemID}: ${error.message}`);
     }
     try {
-      const crimewatchState = lazyRequire("../services/security/crimewatchState");
+      const crimewatchState = getCrimewatchState();
       if (crimewatchState && typeof crimewatchState.tickScene === "function") {
         tickProfiler.section("crimewatch", () => crimewatchState.tickScene(this, clockState.wallclockNowMs));
       }
@@ -497,7 +644,7 @@ tick(wallclockNow) {
       );
     }
     try {
-      const npcService = lazyRequire("./npc");
+      const npcService = getNpcService();
       if (npcService && typeof npcService.tickScene === "function") {
         tickProfiler.section("npc", () => npcService.tickScene(this, now));
       }
@@ -505,7 +652,7 @@ tick(wallclockNow) {
       log.warn(`[SpaceRuntime] NPC tick failed for system=${this.systemID}: ${error.message}`);
     }
     try {
-      const bountyRuntime = lazyRequire("../services/bounty/bountyRuntime");
+      const bountyRuntime = getBountyRuntime();
       if (bountyRuntime && typeof bountyRuntime.tickScene === "function") {
         tickProfiler.section("bounty", () => bountyRuntime.tickScene(this, now));
       }
@@ -514,7 +661,7 @@ tick(wallclockNow) {
     }
     if (config.miningEnabled === true) {
       try {
-        const miningRuntime = lazyRequire("../services/mining/miningRuntime");
+        const miningRuntime = getMiningRuntime();
         if (miningRuntime && typeof miningRuntime.tickScene === "function") {
           tickProfiler.section("mining", () => miningRuntime.tickScene(this, now));
         }
@@ -522,16 +669,18 @@ tick(wallclockNow) {
         log.warn(`[SpaceRuntime] Mining tick failed for system=${this.systemID}: ${error.message}`);
       }
     }
-    try {
-      const droneRuntime = lazyRequire("../services/drone/droneRuntime");
-      if (droneRuntime && typeof droneRuntime.tickScene === "function") {
-        tickProfiler.section("drone", () => droneRuntime.tickScene(this, now));
+    if (!(this.droneEntityIDs instanceof Set) || this.droneEntityIDs.size > 0) {
+      try {
+        const droneRuntime = getDroneRuntime();
+        if (droneRuntime && typeof droneRuntime.tickScene === "function") {
+          tickProfiler.section("drone", () => droneRuntime.tickScene(this, now));
+        }
+      } catch (error) {
+        log.warn(`[SpaceRuntime] Drone tick failed for system=${this.systemID}: ${error.message}`);
       }
-    } catch (error) {
-      log.warn(`[SpaceRuntime] Drone tick failed for system=${this.systemID}: ${error.message}`);
     }
     try {
-      const fighterRuntime = lazyRequire("../services/fighter/fighterRuntime");
+      const fighterRuntime = getFighterRuntime();
       if (fighterRuntime && typeof fighterRuntime.tickScene === "function") {
         tickProfiler.section("fighter", () => fighterRuntime.tickScene(this, now));
       }
@@ -539,7 +688,7 @@ tick(wallclockNow) {
       log.warn(`[SpaceRuntime] Fighter tick failed for system=${this.systemID}: ${error.message}`);
     }
     try {
-      const HackingMgrService = lazyRequire("../services/exploration/hackingMgrService");
+      const HackingMgrService = getHackingMgrService();
       if (HackingMgrService && typeof HackingMgrService.tickScene === "function") {
         tickProfiler.section("hacking", () => HackingMgrService.tickScene(this));
       }
@@ -548,7 +697,7 @@ tick(wallclockNow) {
     }
     if (config.wormholesEnabled === true) {
       try {
-        const wormholeRuntime = lazyRequire("../services/exploration/wormholes/wormholeRuntime");
+        const wormholeRuntime = getWormholeRuntime();
         if (wormholeRuntime && typeof wormholeRuntime.tickScene === "function") {
           tickProfiler.section("wormhole", () => wormholeRuntime.tickScene(this, now));
         }
@@ -556,38 +705,49 @@ tick(wallclockNow) {
         log.warn(`[SpaceRuntime] Wormhole tick failed for system=${this.systemID}: ${error.message}`);
       }
     }
-    try {
-      tickProfiler.section("surveyProbe", () => surveyProbeRuntime.tickScene(this, now));
-    } catch (error) {
-      log.warn(`[SpaceRuntime] Survey Probe tick failed for system=${this.systemID}: ${error.message}`);
+    const subsystemFlags = scanEntitySubsystemFlags(this);
+    if (subsystemFlags.hasSurveyProbe) {
+      try {
+        tickProfiler.section("surveyProbe", () => surveyProbeRuntime.tickScene(this, now));
+      } catch (error) {
+        log.warn(`[SpaceRuntime] Survey Probe tick failed for system=${this.systemID}: ${error.message}`);
+      }
     }
-    try {
-      tickProfiler.section("superweapon", () => tickSuperweaponScene(
-        this,
-        now,
-        buildSuperweaponRuntimeCallbacks(this, 0),
-      ));
-    } catch (error) {
-      log.warn(`[SpaceRuntime] Superweapon tick failed for system=${this.systemID}: ${error.message}`);
+    if (subsystemFlags.hasSuperweapon) {
+      try {
+        tickProfiler.section("superweapon", () => tickSuperweaponScene(
+          this,
+          now,
+          getSuperweaponCallbacks(this),
+        ));
+      } catch (error) {
+        log.warn(`[SpaceRuntime] Superweapon tick failed for system=${this.systemID}: ${error.message}`);
+      }
     }
-    try {
-      tickProfiler.section("remoteRepair", () => remoteRepairShowRuntime.tickScene(this, now));
-    } catch (error) {
-      log.warn(`[SpaceRuntime] Remote repair show tick failed for system=${this.systemID}: ${error.message}`);
+    if (this.remoteRepairShowController && this.remoteRepairShowController.active === true) {
+      try {
+        tickProfiler.section("remoteRepair", () => remoteRepairShowRuntime.tickScene(this, now));
+      } catch (error) {
+        log.warn(`[SpaceRuntime] Remote repair show tick failed for system=${this.systemID}: ${error.message}`);
+      }
     }
-    try {
-      tickProfiler.section("tractorBeam", () => tractorBeamRuntime.tickScene(
-        this,
-        now,
-        buildTractorBeamRuntimeCallbacks(this),
-      ));
-    } catch (error) {
-      log.warn(`[SpaceRuntime] Tractor beam tick failed for system=${this.systemID}: ${error.message}`);
+    if (subsystemFlags.hasTractorBeam) {
+      try {
+        tickProfiler.section("tractorBeam", () => tractorBeamRuntime.tickScene(
+          this,
+          now,
+          getTractorBeamCallbacks(this),
+        ));
+      } catch (error) {
+        log.warn(`[SpaceRuntime] Tractor beam tick failed for system=${this.systemID}: ${error.message}`);
+      }
     }
-    try {
-      tickProfiler.section("mobileTractorUnit", () => mobileTractorUnitRuntime.tickScene(this, now));
-    } catch (error) {
-      log.warn(`[SpaceRuntime] Mobile Tractor Unit tick failed for system=${this.systemID}: ${error.message}`);
+    if (subsystemFlags.hasDeployable) {
+      try {
+        tickProfiler.section("mobileTractorUnit", () => mobileTractorUnitRuntime.tickScene(this, now));
+      } catch (error) {
+        log.warn(`[SpaceRuntime] Mobile Tractor Unit tick failed for system=${this.systemID}: ${error.message}`);
+      }
     }
 
     try {
@@ -599,7 +759,7 @@ tick(wallclockNow) {
     // sim time, through the normal health and
     // destruction owners.
     try {
-      tickProfiler.section("breacherPods", () => lazyRequire("./combat/breacherPods").tickScene(this, now));
+      tickProfiler.section("breacherPods", () => getBreacherPods().tickScene(this, now));
     } catch (error) {
       log.warn(`[SpaceRuntime] Breacher pod tick failed for system=${this.systemID}: ${error.message}`);
     }
@@ -617,10 +777,11 @@ tick(wallclockNow) {
     for (const host of controlledStaticStructureDogmaHosts) {
       activeTickDogmaHosts.push(host);
     }
+    const essFieldRuntime = getEssFieldRuntime();
     for (const entity of activeTickDogmaHosts) {
       // Apply ESS restrictions before a pending MJD can deliver its jump at
       // this cycle boundary, including a ship that just flew into the field.
-      lazyRequire("../services/dynamic/essFieldRuntime").enforceEntity(this, entity, now);
+      essFieldRuntime.enforceEntity(this, entity, now);
       if (Array.isArray(entity.pendingModuleStopNotifications) && entity.pendingModuleStopNotifications.length > 0) {
         const flushSession = entity.session || getOwningSessionForEntity(this, entity);
         if (flushSession && isReadyForDestiny(flushSession)) {
@@ -1089,7 +1250,7 @@ tick(wallclockNow) {
             effectState.miningEffect === true
           ) {
             try {
-              miningRuntimeForCycle = lazyRequire("../services/mining/miningRuntime");
+              miningRuntimeForCycle = getMiningRuntime();
               const boundaryResult =
                 miningRuntimeForCycle &&
                 typeof miningRuntimeForCycle.prepareMiningCycleBoundary === "function"
@@ -1526,7 +1687,7 @@ tick(wallclockNow) {
             continue;
           }
           if (effectState.assistanceModuleEffect === true &&
-              !lazyRequire("../services/security/crimewatchState").evaluateRemoteAssistance(
+              !getCrimewatchState().evaluateRemoteAssistance(
                 this, entity, this.getEntityByID(toInt(effectState.targetID, 0)),
               ).success) {
             if (entity.session && isReadyForDestiny(entity.session)) {
@@ -2040,7 +2201,7 @@ tick(wallclockNow) {
               scene: this,
               entity,
               effectState,
-              callbacks: buildTractorBeamRuntimeCallbacks(this),
+              callbacks: getTractorBeamCallbacks(this),
             });
             if (!cycleResult.success) {
               cycleExecutedForHeat = false;
@@ -2397,58 +2558,60 @@ tick(wallclockNow) {
           // Starbase structures are the only other entities that recharge here.
           // Check the category first so drones, wrecks and missiles skip the call.
           (toInt(entity.categoryID, 0) === CATEGORY_STARBASE &&
-            lazyRequire("../services/starbase/starbaseRepairRuntime")
+            getStarbaseRepairRuntime()
               .canRechargeStarbaseShield(entity, { scene: this, nowMs: Date.now() }))) &&
         toFiniteNumber(entity.shieldCapacity, 0) > 0 &&
         toFiniteNumber(entity.shieldRechargeRate, 0) > 0
       ) {
-        const previousConditionState = normalizeShipConditionState(entity.conditionState);
-        const shieldRatio = clamp(
-          toFiniteNumber(previousConditionState.shieldCharge, 0),
-          0,
-          1,
-        );
-        if (shieldRatio < 1) {
-          const shieldCapacity = entity.shieldCapacity;
-          const rechargeSeconds = entity.shieldRechargeRate / 1000;
-          const seededShieldRatio =
-            shieldRatio > 0
-              ? shieldRatio
-              : Math.min(1, 1 / Math.max(1, shieldCapacity));
-          const rechargedRatio = advancePassiveRechargeRatio(
-            seededShieldRatio,
-            deltaSeconds,
-            rechargeSeconds,
+        if (!(entity.conditionState && Number(entity.conditionState.shieldCharge) >= 1)) {
+          const previousConditionState = normalizeShipConditionState(entity.conditionState);
+          const shieldRatio = clamp(
+            toFiniteNumber(previousConditionState.shieldCharge, 0),
+            0,
+            1,
           );
-          const newShieldRatio = settlePassiveRechargeRatio(rechargedRatio, shieldCapacity);
-          if (Math.abs(newShieldRatio - shieldRatio) > 1e-9) {
-            entity.conditionState = normalizeShipConditionState({
-              ...previousConditionState,
-              shieldCharge: newShieldRatio,
-            });
-            const lastShieldNotify = toFiniteNumber(entity._lastShieldNotifyAtMs, 0);
-            if (now - lastShieldNotify >= 500) {
-              const healthTransitionResult = buildShipHealthTransitionResult(
-                entity,
-                previousConditionState,
-              );
-              if (toInt(entity.categoryID, 0) === 23) {
-                const persisted = lazyRequire("../services/starbase/starbaseRepairRuntime")
-                  .commitStarbaseHealthChange(entity, previousConditionState,
-                    { scene: this, nowMs: Date.now(), recoverIncapacitated: false });
-                if (!persisted.success) continue;
-              } else {
-                persistDynamicEntity(entity);
-              }
-              if (entity.session && isReadyForDestiny(entity.session)) {
-                notifyShipHealthAttributesToSession(
-                  entity.session,
+          if (shieldRatio < 1) {
+            const shieldCapacity = entity.shieldCapacity;
+            const rechargeSeconds = entity.shieldRechargeRate / 1000;
+            const seededShieldRatio =
+              shieldRatio > 0
+                ? shieldRatio
+                : Math.min(1, 1 / Math.max(1, shieldCapacity));
+            const rechargedRatio = advancePassiveRechargeRatio(
+              seededShieldRatio,
+              deltaSeconds,
+              rechargeSeconds,
+            );
+            const newShieldRatio = settlePassiveRechargeRatio(rechargedRatio, shieldCapacity);
+            if (Math.abs(newShieldRatio - shieldRatio) > 1e-9) {
+              entity.conditionState = normalizeShipConditionState({
+                ...previousConditionState,
+                shieldCharge: newShieldRatio,
+              });
+              const lastShieldNotify = toFiniteNumber(entity._lastShieldNotifyAtMs, 0);
+              if (now - lastShieldNotify >= 500) {
+                const healthTransitionResult = buildShipHealthTransitionResult(
                   entity,
-                  healthTransitionResult,
-                  now,
+                  previousConditionState,
                 );
+                if (toInt(entity.categoryID, 0) === 23) {
+                  const persisted = getStarbaseRepairRuntime()
+                    .commitStarbaseHealthChange(entity, previousConditionState,
+                      { scene: this, nowMs: Date.now(), recoverIncapacitated: false });
+                  if (!persisted.success) continue;
+                } else {
+                  persistDynamicEntity(entity);
+                }
+                if (entity.session && isReadyForDestiny(entity.session)) {
+                  notifyShipHealthAttributesToSession(
+                    entity.session,
+                    entity,
+                    healthTransitionResult,
+                    now,
+                  );
+                }
+                entity._lastShieldNotifyAtMs = now;
               }
-              entity._lastShieldNotifyAtMs = now;
             }
           }
         }
@@ -2471,18 +2634,20 @@ tick(wallclockNow) {
     }
     // The align gate runs at the top of every Destiny
     // tick's doPreTick (scene/pilotCommands.js gateAligningWarps), not here.
-    try {
-      tickProfiler.section("superTitanShow", () => tickSuperTitanShowScene(
-        this,
-        now,
-        buildSuperweaponRuntimeCallbacks(this, 0),
-      ));
-    } catch (error) {
-      log.warn(`[SpaceRuntime] Super titan show tick failed for system=${this.systemID}: ${error.message}`);
+    if (this.superTitanShowController && this.superTitanShowController.active === true) {
+      try {
+        tickProfiler.section("superTitanShow", () => tickSuperTitanShowScene(
+          this,
+          now,
+          getSuperweaponCallbacks(this),
+        ));
+      } catch (error) {
+        log.warn(`[SpaceRuntime] Super titan show tick failed for system=${this.systemID}: ${error.message}`);
+      }
     }
 
     if (dockRequests.size > 0) {
-      const { dockSession } = lazyRequire("./transitions");
+      const { dockSession } = getTransitions();
       for (const request of dockRequests.values()) {
         const result = dockSession(request.session, request.stationID);
         if (!result.success) {
@@ -2498,18 +2663,18 @@ tick(wallclockNow) {
 
     this.validateAllTargetLocks(now);
     try {
-      lazyRequire("../services/spaceComponents/towGameObjectiveRuntime").tickScene(this);
+      getTowGameObjectiveRuntime().tickScene(this);
     } catch (error) {
       log.warn(`[Tow] Scene cleanup failed for system=${this.systemID}: ${error.message}`);
     }
     try {
-      lazyRequire("../services/activity/pvpFilamentQueueRuntime").tickScene(this);
+      getPvpFilamentQueueRuntime().tickScene(this);
     } catch (error) {
       log.warn(`[PvpFilaments] Scene queue cleanup failed for system=${this.systemID}: ${error.message}`);
     }
     if (this._voidReplay) {
       try {
-        lazyRequire("../services/activity/voidReplayRuntime").tickScene(this);
+        getVoidReplayRuntime().tickScene(this);
       } catch (error) {
         log.warn(`[VoidReplay] Scene update failed for system=${this.systemID}: ${error.message}`);
       }
@@ -2539,7 +2704,7 @@ tick(wallclockNow) {
       );
     }
     try {
-      tickProfiler.section("beltRats", () => lazyRequire("./npc/beltRatRuntime").tickScene(this, now));
+      tickProfiler.section("beltRats", () => getBeltRatRuntime().tickScene(this, now));
     } catch (error) {
       log.warn(`[SpaceRuntime] Occupied mining-site rat check failed for system=${this.systemID}: ${error.message}`);
     }
@@ -2549,19 +2714,21 @@ tick(wallclockNow) {
     spatialTrace.recordSimulationState(this, now);
     // Locks, tethers, NPC relevance, arrivals, HUD and cloak timers: no
     // visibility work is left here.
-    try {
-      require("../ordinaryLogoff").processScene(this, clockState.wallclockNowMs);
-    } catch (error) {
-      log.warn(`[SpaceRuntime] Offline ship tick failed for system=${this.systemID}: ${error.message}`);
-    }
-    // Safe logoff, last: a countdown whose deadline has passed logs its pilot
-    // off; one whose conditions broke is aborted. Its deadline is wall-clock
-    // time.
-    try {
-      lazyRequire("../services/ship/safeLogoffRuntime")
-        .processScene(this, clockState.wallclockNowMs);
-    } catch (error) {
-      log.warn(`[SpaceRuntime] Safe logoff tick failed for system=${this.systemID}: ${error.message}`);
+    if (!(this.sessions instanceof Map) || this.sessions.size > 0) {
+      try {
+        getOrdinaryLogoff().processScene(this, clockState.wallclockNowMs);
+      } catch (error) {
+        log.warn(`[SpaceRuntime] Offline ship tick failed for system=${this.systemID}: ${error.message}`);
+      }
+      // Safe logoff, last: a countdown whose deadline has passed logs its pilot
+      // off; one whose conditions broke is aborted. Its deadline is wall-clock
+      // time.
+      try {
+        getSafeLogoffRuntime()
+          .processScene(this, clockState.wallclockNowMs);
+      } catch (error) {
+        log.warn(`[SpaceRuntime] Safe logoff tick failed for system=${this.systemID}: ${error.message}`);
+      }
     }
     this._tickTargetingStatsCache = null;
   },

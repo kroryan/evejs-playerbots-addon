@@ -64,7 +64,13 @@ const MAX_CONCURRENT_DISPATCH = Math.max(
 // Playerbots: steps of pilots a player can see (payload.urgent) go first and
 // may use a few slots beyond the cap, so a bot under fire near a player is
 // not stuck behind minutes of out-of-sight work.
-const URGENT_EXTRA_SLOTS = Math.max(0, Math.min(64, Math.trunc(Number(process.env.EVEJS_SCHEDULER_URGENT_EXTRA_SLOTS)) || 8));
+const URGENT_EXTRA_SLOTS = (() => {
+  const raw = process.env.EVEJS_SCHEDULER_URGENT_EXTRA_SLOTS;
+  const parsed = raw === undefined || raw === null || String(raw).trim() === ""
+    ? Number.NaN
+    : Math.trunc(Number(raw));
+  return Number.isFinite(parsed) ? Math.max(0, Math.min(64, parsed)) : 8;
+})();
 function isUrgentJob(job) {
   return Boolean(job && job.payload && job.payload.urgent === true);
 }
@@ -226,6 +232,7 @@ function armTimer() {
 // A new or changed job can only move the wake earlier. A removed or postponed
 // job leaves the timer where it is; that wake finds nothing due and rescans.
 function armTimerAt(wakeAtMs) {
+  if (dispatchPaused) return;
   if (timer && armedWakeAtMs !== null && armedWakeAtMs <= wakeAtMs) return;
   setWakeTimer(Math.max(Date.now(), wakeAtMs));
 }
@@ -436,6 +443,7 @@ async function handleCommand(command, payload = {}, { metadata }) {
       if (readJob(jobID)) cancelled += 1;
       await removeJob(jobID);
     }
+    if (cancelled > 0) armTimer();
     return { cancelled };
   }
   if (command === "wakeEarlier") {
@@ -450,7 +458,7 @@ async function handleCommand(command, payload = {}, { metadata }) {
     const next = { ...current, dueAtMs: Math.min(current.dueAtMs, dueAtMs), updatedAtMs: Date.now(),
       ...(markUrgent ? { payload: { ...(current.payload || {}), urgent: true } } : {}) };
     writeJob(jobID, next);
-    armTimerAt(dueAtMs);
+    armTimerAt(next.dueAtMs);
     return cloneValue(next);
   }
   if (command === "renewLease") {
@@ -464,11 +472,13 @@ async function handleCommand(command, payload = {}, { metadata }) {
   }
   if (command === "cancel") {
     await removeJob(normalizeJobID(payload.jobID));
+    armTimer();
     return true;
   }
   if (command === "ack") {
     const current = requireLease(payload);
     await removeJob(current.jobID);
+    armTimer();
     return true;
   }
   if (command === "validateLease") {
@@ -494,7 +504,7 @@ async function handleCommand(command, payload = {}, { metadata }) {
       updatedAtMs: Date.now(),
     };
     writeJob(current.jobID, next);
-    if (!deadLettered) armTimerAt(next.dueAtMs);
+    armTimer();
     return cloneValue(next);
   }
   if (command === "get") {

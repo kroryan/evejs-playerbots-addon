@@ -20,6 +20,8 @@ const HOLD_LIMIT_MS = 20 * 60_000;
 const RELEASE_PER_TICK = 25;
 const holding = new Map(); // characterID -> { since, reason }
 const RESTART_MS = 5_000;
+const AWAITING_PLAN_TIMEOUT_MS = 30_000;
+const DEFAULT_DIRECTOR_MAX_OLD_SPACE_MB = 128;
 const WORKER = path.join(__dirname, "playerBotDirectorProcess.worker.js");
 
 const lazy = (file) => { let cached; return () => (cached ||= require(file)); };
@@ -35,7 +37,7 @@ const deps = {
 
 const state = {
   child: null, ready: false, pid: 0, startedAt: 0, restarts: 0, lastExit: null, lastError: null,
-  timer: null, restartTimer: null, seq: 0, executing: false, worker: null, snapshot: null,
+  timer: null, restartTimer: null, seq: 0, awaitingSeq: 0, awaitingSince: 0, executing: false, worker: null, snapshot: null,
   lastBatch: null, totals: { batches: 0, tried: 0, assigned: 0, nothing: 0, failed: 0, skipped: 0 },
 };
 
@@ -62,11 +64,22 @@ function log(level, message) {
   try { require("../../utils/logger")[level](`[PlayerBots] ${message}`); } catch (_) { /* no logger */ }
 }
 
+function directorHeapLimitMb() {
+  const parsed = Math.trunc(Number(process.env.EVEJS_PLAYER_BOTS_DIRECTOR_MAX_OLD_SPACE_MB));
+  return Number.isFinite(parsed) && parsed > 0 ? Math.max(64, parsed) : DEFAULT_DIRECTOR_MAX_OLD_SPACE_MB;
+}
+
 function spawn() {
   if (state.child || !enabled()) return;
   let child;
   try {
-    child = deps.fork()(WORKER, [], { stdio: ["ignore", "inherit", "inherit", "ipc"], execArgv: [], env: { ...process.env } });
+    const childEnv = { ...process.env };
+    delete childEnv.NODE_OPTIONS;
+    child = deps.fork()(WORKER, [], {
+      stdio: ["ignore", "inherit", "inherit", "ipc"],
+      execArgv: [`--max-old-space-size=${directorHeapLimitMb()}`],
+      env: childEnv,
+    });
   } catch (error) {
     state.lastError = `fork: ${error.message}`;
     scheduleRestart();
@@ -82,6 +95,8 @@ function spawn() {
     state.child = null;
     state.ready = false;
     state.executing = false;
+    state.awaitingSeq = 0;
+    state.awaitingSince = 0;
     state.lastExit = { at: new Date().toISOString(), code, signal };
     log("warn", `Director process exited (code ${code}, signal ${signal || "none"}); new jobs wait until it restarts.`);
     scheduleRestart();
@@ -206,7 +221,11 @@ function buildSnapshot(now = Date.now()) {
 function tick() {
   if (!enabled()) { stopChild(); return; }
   if (!state.child) { spawn(); return; }
-  if (!state.ready || state.executing) return;
+  if (
+    !state.ready ||
+    state.executing ||
+    (state.awaitingSeq && Date.now() - Number(state.awaitingSince || 0) < AWAITING_PLAN_TIMEOUT_MS)
+  ) return;
   let snapshot;
   try { snapshot = buildSnapshot(); } catch (error) { state.lastError = `snapshot: ${error.message}`; return; }
   const { _summary, _release, ...payload } = snapshot;
@@ -238,16 +257,30 @@ function tick() {
     }
   }
   state.seq += 1;
-  send({ type: "snapshot", seq: state.seq, snapshot: payload });
+  state.awaitingSeq = state.seq;
+  state.awaitingSince = Date.now();
+  if (!send({ type: "snapshot", seq: state.seq, snapshot: payload })) {
+    state.awaitingSeq = 0;
+    state.awaitingSince = 0;
+  }
 }
 
 function onMessage(message) {
   if (!message || typeof message !== "object") return;
   if (message.type === "ready") { state.ready = true; state.pid = positive(message.pid); log("info", `Director process ready (pid ${state.pid}).`); return; }
   if (message.type === "status") { state.worker = message.status || null; return; }
-  if (message.type === "error") { state.lastError = String(message.message || "").slice(0, 300); return; }
+  if (message.type === "error") {
+    state.awaitingSeq = 0;
+    state.awaitingSince = 0;
+    state.lastError = String(message.message || "").slice(0, 300);
+    return;
+  }
   if (message.type === "plan") {
     state.worker = message.status || state.worker;
+    if (message.seq != null && Number(message.seq) !== Number(state.seq)) return;
+    state.awaitingSeq = 0;
+    state.awaitingSince = 0;
+    if (state.executing) return;
     const ids = (Array.isArray(message.characterIDs) ? message.characterIDs : []).map(positive).filter(Boolean);
     if (!ids.length) return;
     state.executing = true;
@@ -278,7 +311,11 @@ function skipReason(id, entry) {
   if (Number(entry.noWorkUntil) > now) return "rechecked recently, nothing fit";
   try { if (deps.director().isBusy(id)) return "busy (interrupt, fleet duty, review or defense)"; } catch (_) { /* unknown */ }
   let record = {};
-  try { record = require("../character/characterState").getCharacterRecord(id) || {}; } catch (_) { record = {}; }
+  try {
+    const characters = require("../character/characterState");
+    const readCharacter = characters.peekCharacterRecord || characters.readSharedCharacterRecord || characters.getCharacterRecord;
+    record = (typeof readCharacter === "function" ? readCharacter(id) : null) || {};
+  } catch (_) { record = {}; }
   if (Number(record.shipTypeID) === 670) return "in a capsule";
   if (!Number(record.stationID || record.structureID) && !Number(record.solarSystemID)) return "no known location";
   return "passed over before a job was chosen";
@@ -335,6 +372,8 @@ function stopChild() {
   const child = state.child;
   state.child = null;
   state.ready = false;
+  state.awaitingSeq = 0;
+  state.awaitingSince = 0;
   if (child) { try { child.kill(); } catch (_) { /* gone */ } }
 }
 
@@ -374,4 +413,4 @@ function status() {
   };
 }
 
-module.exports = { start, stop, enabled, noteIdle, status, _testing: { state, deps, buildSnapshot, classify, execute, onMessage } };
+module.exports = { start, stop, enabled, noteIdle, status, _testing: { state, deps, buildSnapshot, classify, execute, onMessage, skipReason, spawn, tick } };

@@ -10,6 +10,12 @@ const FIRST_BEAT_MS = 30_000;
 const state = { running: false, ticks: 0, lastError: null, timer: null };
 
 function beat() {
+  try {
+    if (require("../../gameStore").isShutdownInProgress?.()) {
+      stop();
+      return;
+    }
+  } catch (_) {}
   state.ticks += 1;
   const now = Date.now();
   try { require("./playerBotBrainBridge").start(); } catch (error) { state.lastError = `bridge: ${error.message}`; }
@@ -38,6 +44,12 @@ function beat() {
 function install() {
   if (state.timer) return;
   const kick = setTimeout(() => {
+    try {
+      if (require("../../gameStore").isShutdownInProgress?.()) {
+        stop();
+        return;
+      }
+    } catch (_) {}
     state.running = true;
     try { require("./playerBotDirectorProcessRuntime").start(); } catch (error) { state.lastError = `director: ${error.message}`; }
     state.timer = setInterval(beat, BEAT_MS);
@@ -48,8 +60,18 @@ function install() {
   state.timer = kick;
 }
 
+function stop() {
+  if (state.timer) {
+    clearTimeout(state.timer);
+    clearInterval(state.timer);
+    state.timer = null;
+  }
+  state.running = false;
+  try { require("./playerBotDirectorProcessRuntime").stop?.(); } catch (_) {}
+}
+
 function status() {
   return { running: state.running, ticks: state.ticks, lastError: state.lastError };
 }
 
-module.exports = { install, status, _testing: { beat, state } };
+module.exports = { install, stop, status, _testing: { beat, state } };
