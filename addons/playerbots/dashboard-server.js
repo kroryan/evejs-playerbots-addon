@@ -677,7 +677,8 @@ function createDashboardServer(options = {}) {
           method: isWrite ? "POST" : "GET",
           headers: { accept: "application/json", "content-type": "application/json" },
           body: isWrite ? JSON.stringify(body || {}) : undefined,
-          signal: timeoutSignal(isTest ? 12_000 : 5_000),
+          // /api/brain-test probes an LLM endpoint whose server-side timeout is 60s.
+          signal: timeoutSignal(isTest ? 65_000 : 5_000),
         });
         const payload = Buffer.from(await upstream.arrayBuffer());
         if (payload.length > MAX_PROXY_BYTES) throw new Error("too large");

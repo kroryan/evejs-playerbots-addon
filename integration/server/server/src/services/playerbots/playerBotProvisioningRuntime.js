@@ -352,13 +352,20 @@ function buildSkillProfile(bot) {
 }
 
 // Drops skills the pilot does not need when it holds the full set from
-// profile 20. Returns how many were removed.
-function trimSkills(bot, skills, profile) {
+// profile 20. Preserves injector-trained skills when skillInjectorsEnabled is
+// active on modern (v21+) profiles. Returns how many were removed.
+function trimSkills(bot, skills, profile, entry = null) {
+  let injectorsOn = false;
+  try { injectorsOn = require("./playerBotConfigurationRuntime").getSettings().skillInjectorsEnabled === true; } catch (_) { injectorsOn = false; }
+  const profileVersion = Number((entry && entry.skillProfileVersion) ?? (bot && bot.skillProfileVersion)) || 0;
+  if (injectorsOn && profileVersion >= 21) return 0;
   const current = skills.getCharacterSkillMap(bot.characterID);
   const size = current ? (typeof current.size === "number" ? current.size : Object.keys(current).length) : 0;
   if (size <= TRIM_ABOVE_SKILLS || typeof skills.removeCharacterSkillTypes !== "function") return 0;
   const keep = new Set([...profile.keys()].map(Number));
-  const record = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const cs = require("../character/characterState");
+  const readChar = cs.peekCharacterRecord || cs.readSharedCharacterRecord || cs.getCharacterRecord;
+  const record = (typeof readChar === "function" ? readChar(bot.characterID) : null) || {};
   const types = [Number(record.shipTypeID) || 0];
   try {
     for (const item of require("../fitting/liveFittingState").getFittedModuleItems(bot.characterID, Number(record.shipID) || 0) || []) types.push(Number(item.typeID) || 0);
@@ -382,12 +389,13 @@ function trimSkills(bot, skills, profile) {
   return drop.length;
 }
 
-function applySkillProfile(bot) {
+function applySkillProfile(bot, entry = null) {
   const skills = require("../skills/skillState");
-  try { trimSkills(bot, skills, buildSkillProfile(bot)); } catch (_) { /* trimmed next pass */ }
+  const profile = buildSkillProfile(bot);
+  try { trimSkills(bot, skills, profile, entry); } catch (_) { /* trimmed next pass */ }
   const current = skills.getCharacterSkillMap(bot.characterID);
   const grants = [];
-  for (const [typeID, level] of buildSkillProfile(bot)) {
+  for (const [typeID, level] of profile) {
     const record = current && (current.get ? current.get(typeID) : current[typeID]);
     const currentLevel = Number(record && (record.trainedSkillLevel ?? record.skillLevel)) || 0;
     if (level > currentLevel) grants.push({ typeID, level });
@@ -543,7 +551,7 @@ async function provisionRoster(bots = []) {
     }
     if (Number(entry.skillProfileVersion) !== SKILL_PROFILE_VERSION && skillGrantsThisPass < MAX_SKILL_GRANTS_PER_PASS) {
       try {
-        const raised = applySkillProfile(bot);
+        const raised = applySkillProfile(bot, entry);
         skillGrantsThisPass += 1;
         summary.skillsRaised += raised;
         entry.skillProfileVersion = SKILL_PROFILE_VERSION;
@@ -579,4 +587,5 @@ module.exports = {
   getProvisioningRecord,
   reconcileManagedCorporationMemberLimits,
   provisionRoster,
+  _testing: { trimSkills, applySkillProfile },
 };

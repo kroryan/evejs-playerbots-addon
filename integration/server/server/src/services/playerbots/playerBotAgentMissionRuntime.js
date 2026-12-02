@@ -88,20 +88,34 @@ function supportsMission(record, kind) {
 // cruisers 3, battleships 4); haulers and mining ships run any level.
 const LEVEL_BY_TIER = [1, 1, 2, 3, 3, 4];
 function maxLevelFor(bot, character, kind) {
+  const shipTypeID = Number(character && character.shipTypeID) || 0;
   if (kind !== "security") {
     const role = kind === "mining" ? "mining" : "trade";
     try {
       const entry = require("./playerBotFitCatalogRuntime").assignment(bot);
-      if (entry && entry.role === role && Number(entry.hullTypeID) === Number(character.shipTypeID)) return MAX_AGENT_LEVEL;
+      if (entry && entry.role === role && Number(entry.hullTypeID) === shipTypeID) return MAX_AGENT_LEVEL;
     } catch (_) { /* no catalog fit */ }
+    try {
+      const type = require("../inventory/itemTypeRegistry").resolveItemByTypeID(shipTypeID) || {};
+      const g = Number(type.groupID) || 0;
+      if (kind === "mining" && [463, 543, 941, 883].includes(g)) return MAX_AGENT_LEVEL;
+      if (kind === "transport" && [28, 380, 513, 902, 1202].includes(g)) return MAX_AGENT_LEVEL;
+    } catch (_) {}
     return 2;
   }
   try {
     const entry = require("./playerBotFitCatalogRuntime").assignment(bot);
-    if (entry && Number(entry.hullTypeID) === Number(character.shipTypeID)) {
+    if (entry && Number(entry.hullTypeID) === shipTypeID) {
       return LEVEL_BY_TIER[Math.max(0, Math.min(5, Number(entry.tier) || 1))];
     }
   } catch (_) { /* no catalog fit */ }
+  try {
+    const hullSize = Number(require("./playerBotJobHullRuntime").hullSize(shipTypeID)) || 0;
+    if (hullSize >= 5) return 4;
+    if (hullSize === 4) return 3;
+    if (hullSize === 3) return 2;
+    if (require("./playerBotCapitalRuntime").isCapitalType(shipTypeID)) return 4;
+  } catch (_) {}
   return 1;
 }
 
@@ -300,7 +314,7 @@ async function advanceCombat(operation, bot, attached, context, state, kit) {
     const stepped = require("./playerBotCombatStepRuntime").step(bot, targetID);
     if (stepped && stepped.withdraw) {
       operation.withdrawReason = `Left the mission site: ${stepped.withdraw}.`;
-      return setStage(operation, kit, "withdraw", operation.withdrawReason);
+      return await setStageDurable(operation, kit, "withdraw", operation.withdrawReason);
     }
     if (stepped && stepped.handled) return { delayMs: WAIT };
   } catch (_) { /* drone-only fallback */ }
@@ -364,7 +378,7 @@ async function simulateSecuritySite(operation, bot, kit, native, wallet) {
   let simulate = false;
   try { simulate = require("./playerBotFidelityRuntime").shouldSimulate(operation.missionSystemID, { characterID: bot.characterID }); } catch (_) { simulate = false; }
   if (!simulate) {
-    if (operation.simSite) { delete operation.simSite; kit.save(operation); }
+    if (operation.simSite) { delete operation.simSite; await saveMissionKit(kit, operation); }
     return null;
   }
   const sim = require("./playerBotSimJobRuntime");
@@ -373,7 +387,7 @@ async function simulateSecuritySite(operation, bot, kit, native, wallet) {
     const trip = sim.plan(missionJobKind(operation), operation.missionSystemID);
     operation.simSite = { startedAt: now, endsAt: now + trip.durationMs, isk: trip.isk, lost: trip.lost, durationMs: trip.durationMs };
     kit.record(operation, `Out of sight: the mission site in system ${operation.missionSystemID} is flown on paper (${Math.round(trip.durationMs / 60_000)} min).`);
-    kit.save(operation);
+    await saveMissionKit(kit, operation);
     return { delayMs: Math.min(trip.durationMs, 60_000) };
   }
   if (now < Number(operation.simSite.endsAt)) return { delayMs: Math.min(Number(operation.simSite.endsAt) - now, 60_000) };
@@ -383,7 +397,7 @@ async function simulateSecuritySite(operation, bot, kit, native, wallet) {
   if (trip.lost) {
     await sim.paperLoss(bot, { systemID: operation.missionSystemID, reason: "mission site" });
     operation.withdrawReason = "The pilot lost its ship in the mission site (simulated).";
-    return setStage(operation, kit, "withdraw", operation.withdrawReason);
+    return await setStageDurable(operation, kit, "withdraw", operation.withdrawReason);
   }
   // Mark the objective first: if the mission system refuses, the site is
   // flown live and its bounties are paid there, not twice.
@@ -391,12 +405,12 @@ async function simulateSecuritySite(operation, bot, kit, native, wallet) {
   if (!done || done.success === false) {
     kit.record(operation, `The simulated site could not mark the objective (${done && done.errorMsg || "unknown"}); flying it live.`);
     operation.simLiveOnly = true;
-    kit.save(operation);
+    await saveMissionKit(kit, operation);
     return null;
   }
   await sim.pay(bot, trip.isk, `Bounty prizes, mission in system ${operation.missionSystemID} (simulated)`,
     `playerbots.sim-mission:${operation.operationID || bot.characterID}:${trip.startedAt}`);
-  return setStage(operation, kit, "turn-in", `Mission site done on paper: ${Number(trip.isk).toLocaleString("en-US")} ISK in bounties.`);
+  return await setStageDurable(operation, kit, "turn-in", `Mission site done on paper: ${Number(trip.isk).toLocaleString("en-US")} ISK in bounties.`);
 }
 
 function missionJobKind(operation) {
@@ -681,4 +695,4 @@ function warpMission(session, agentID) {
   }, ["dungeon", 0, 0, false, 0], session);
 }
 
-module.exports = { getPlan, supportsMission, advance, warpMission, rewardFromJournal };
+module.exports = { getPlan, supportsMission, advance, warpMission, rewardFromJournal, _testing: { maxLevelFor, simulateSecuritySite } };

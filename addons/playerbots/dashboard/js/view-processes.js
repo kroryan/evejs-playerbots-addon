@@ -11,6 +11,7 @@ const HISTORY = 40;
 const history = new Map(); // node id -> [first metric value]
 let timer = null;
 let last = null;
+let devListenerBound = false;
 let mode = "overview";
 try { mode = localStorage.getItem("playerbots.processes.mode") === "advanced" ? "advanced" : "overview"; } catch { mode = "overview"; }
 
@@ -142,7 +143,10 @@ export async function render(ctx) {
   $("view").innerHTML = `${pageHead("cpu", "Processes", "What carries the bots, how busy each part is, and why. Updates every 3 seconds.", actions)}
     <div id="ptree-host">${icon("refresh")} Loading…</div>`;
   for (const button of document.querySelectorAll("[data-pmode]")) button.addEventListener("click", () => setMode(button.dataset.pmode));
-  document.addEventListener("playerbots:developer", () => { if (last) draw(last); }, { once: true });
+  if (!devListenerBound) {
+    devListenerBound = true;
+    document.addEventListener("playerbots:developer", () => { if ($("ptree-host") && last) draw(last); });
+  }
   if (last) draw(last);
   await refresh();
   if (!timer) timer = setInterval(refresh, REFRESH_MS);

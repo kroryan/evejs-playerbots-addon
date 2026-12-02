@@ -69,7 +69,9 @@ function price(typeID) {
 }
 
 function corpOf(characterID) {
-  return positive((require("../character/characterState").getCharacterRecord(positive(characterID)) || {}).corporationID);
+  const cs = require("../character/characterState");
+  const fn = cs.peekCharacterRecord || cs.readSharedCharacterRecord || cs.getCharacterRecord;
+  return positive(((typeof fn === "function" ? fn(positive(characterID)) : null) || {}).corporationID);
 }
 
 // A bot lost a ship: count it, and the corporation replaces doctrine and
@@ -99,7 +101,7 @@ function replaceLoss(victimCharacterID, corporationID, shipTypeID, value, refund
   if (!corporationID || !(value > 0)) return 0;
   let doctrine = false;
   try {
-    const entry = require("./playerBotFitCatalogRuntime").assignment({ characterID: victimCharacterID });
+    const entry = require("./playerBotFitCatalogRuntime").assignment({ characterID: victimCharacterID }, positive(shipTypeID));
     doctrine = Boolean(entry && entry.doctrine && positive(entry.hullTypeID) === positive(shipTypeID));
   } catch (_) { doctrine = false; }
   let capital = false;
@@ -110,10 +112,29 @@ function replaceLoss(victimCharacterID, corporationID, shipTypeID, value, refund
   let amount = Math.min(Math.ceil(value * 1.05), Math.floor(balance * (1 - RESERVE)));
   if (refundCap !== null && refundCap !== undefined) amount = Math.min(amount, Math.max(0, Math.floor(Number(refundCap) || 0)));
   if (!(amount > 0)) return 0;
+  const walletState = require("../account/walletState");
+  if (typeof corp.adjustCorporationWalletDivisionBalanceAsync === "function" && typeof walletState.adjustCharacterBalanceAsync === "function") {
+    void (async () => {
+      const keyBase = `playerbots.srp:${corporationID}:${positive(victimCharacterID)}:${Date.now()}`;
+      const taken = await corp.adjustCorporationWalletDivisionBalanceAsync(corporationID, 1000, -amount, { description: "Ship loss replaced" }, { source: "playerbot-srp", idempotencyKey: `${keyBase}:debit` });
+      if (!taken || taken.success === false) return;
+      const credited = await walletState.adjustCharacterBalanceAsync(positive(victimCharacterID), amount, { description: "Corporation replaced a lost ship" }, { source: "playerbot-srp", idempotencyKey: `${keyBase}:credit` });
+      if (!credited || credited.success === false) {
+        await corp.adjustCorporationWalletDivisionBalanceAsync(corporationID, 1000, amount, { description: "Ship loss replacement refunded" }, { source: "playerbot-srp", idempotencyKey: `${keyBase}:refund` }).catch(() => {});
+        return;
+      }
+      add(corporationID, "replacementIsk", amount);
+    })().catch(() => {});
+    return amount;
+  }
   try {
     const taken = corp.adjustCorporationWalletDivisionBalance(corporationID, 1000, -amount, { description: "Ship loss replaced" });
     if (!taken || taken.success === false) return 0;
-    require("../account/walletState").adjustCharacterBalance(positive(victimCharacterID), amount, { description: "Corporation replaced a lost ship" });
+    const credited = walletState.adjustCharacterBalance(positive(victimCharacterID), amount, { description: "Corporation replaced a lost ship" });
+    if (credited && credited.success === false) {
+      try { corp.adjustCorporationWalletDivisionBalance(corporationID, 1000, amount, { description: "Ship loss replacement refunded" }); } catch (_) {}
+      return 0;
+    }
     add(corporationID, "replacementIsk", amount);
     return amount;
   } catch (_) { return 0; }

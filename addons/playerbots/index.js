@@ -79,7 +79,7 @@ async function syncRuntimeSettings() {
   BOT_CONCURRENCY = boundedInteger(settings.addonConcurrency, BOT_CONCURRENCY, 1, 100);
   REQUEST_TIMEOUT_MS = boundedInteger(settings.addonRequestTimeoutMs, REQUEST_TIMEOUT_MS, 10_000, 10 * 60 * 1000);
   ROSTER_SEED_ENABLED = settings.rosterSeedEnabled === true;
-  ROSTER_TARGET = boundedInteger(settings.rosterTarget, ROSTER_TARGET, 30, 15_000);
+  ROSTER_TARGET = boundedInteger(settings.rosterTarget, ROSTER_TARGET, 30, 25_000);
   ROSTER_SEED_BATCH_SIZE = boundedInteger(settings.rosterSeedBatchSize, ROSTER_SEED_BATCH_SIZE, 1, 25);
   ROSTER_SEED_INTERVAL_MS = boundedInteger(settings.rosterSeedIntervalMs, ROSTER_SEED_INTERVAL_MS, 5_000, 5 * 60 * 1000);
   return settings;

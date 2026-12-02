@@ -185,7 +185,9 @@ function ratCorporation(systemID) {
 async function paperLoss(bot, { systemID, reason = "simulated loss", attackerCharacterID = 0, attackerCorporationID = 0, attackerShipTypeID = 0 } = {}) {
   if (!positive(attackerCharacterID) && !positive(attackerCorporationID)) attackerCorporationID = ratCorporation(systemID);
   const id = positive(bot && bot.characterID);
-  const record = deps.characters().getCharacterRecord(id) || {};
+  const chars = deps.characters();
+  const readChar = chars.peekCharacterRecord || chars.readSharedCharacterRecord || chars.getCharacterRecord;
+  const record = (typeof readChar === "function" ? readChar(id) : null) || {};
   const shipTypeID = positive(record.shipTypeID);
   if (!id || !shipTypeID || shipTypeID === 670) return null;
   // The whole ship goes: hull, fitted modules, drones, charges and cargo.
@@ -221,21 +223,26 @@ async function paperLoss(bot, { systemID, reason = "simulated loss", attackerCha
       items,
     });
   } catch (_) { killmail = null; }
+  if (killmail && killmail.killID) {
+    // Reserve the killID synchronously before awaiting wallet authority so
+    // pollKillmails never sees null and issues an uncapped refund mid-flight.
+    charged.set(String(killmail.killID), 0);
+    if (charged.size > 5_000) charged.delete(charged.keys().next().value);
+  }
   if (value > 0) {
     // A pilot short of ISK pays what it has; the ship is still replaced.
     let balance = value;
     try { balance = Number((deps.wallet().getCharacterWallet(id) || {}).balance) || 0; } catch (_) { balance = value; }
     const charge = Math.min(value, Math.max(0, Math.floor(balance)));
-    chargedISK = charge;
     if (charge > 0) try {
-      await deps.wallet().adjustCharacterBalanceAsync(id, -charge,
+      const debit = await deps.wallet().adjustCharacterBalanceAsync(id, -charge,
         { description: `Replacement ship and fit (${reason})` },
         { source: "playerbot-simulated-loss", idempotencyKey: `playerbots.sim-loss:${id}:${killmail && killmail.killID || Date.now()}` });
+      if (!debit || debit.success !== false) chargedISK = charge;
     } catch (_) { /* the ship is still replaced */ }
   }
   if (killmail && killmail.killID) {
     charged.set(String(killmail.killID), chargedISK);
-    if (charged.size > 5_000) charged.delete(charged.keys().next().value);
   }
   return { killID: killmail && killmail.killID || null, value, charged: chargedISK, shipTypeID };
 }

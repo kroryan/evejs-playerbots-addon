@@ -265,13 +265,18 @@ function ensureBuilderRoles(bot) {
 
 // ---------------------------------------------------------------- demand
 
+function readCharacter(characterID) {
+  const cs = deps.character();
+  const fn = cs.peekCharacterRecord || cs.readSharedCharacterRecord || cs.getCharacterRecord;
+  return (typeof fn === "function" ? fn(characterID) : null) || {};
+}
+
 // The ship ladder rungs a corp's members fly, kept stocked for replacements.
 function doctrineTargets(corporationID, members) {
   const ladder = deps.operations()._testing.combatShipLadder || {};
-  const characterState = deps.character();
   const counts = new Map();
   for (const bot of members) {
-    const character = characterState.getCharacterRecord(bot.characterID) || {};
+    const character = readCharacter(bot.characterID);
     for (const rungs of Object.values(ladder)) {
       const rung = (rungs || []).find((entry) => positive(entry.hullTypeID) === positive(character.shipTypeID));
       if (!rung) continue;
@@ -388,6 +393,7 @@ function planCorporation(corporationID, options = {}) {
   for (const target of targets.filter((entry) => !(Number(plan.dropped[String(entry.typeID)]) > Date.now())).slice(0, MAX_TARGETS)) {
     const expanded = deps.graph().expand(graph, target.typeID, target.units, {
       stock,
+      consumeStock: true,
       buildable: isBuildable,
       blueprintME: (blueprintTypeID) => meByType.get(positive(blueprintTypeID)) || 0,
     });
@@ -402,6 +408,9 @@ function planCorporation(corporationID, options = {}) {
     for (const [typeID, quantity] of Object.entries(expanded.buy)) plan.buy[typeID] = (plan.buy[typeID] || 0) + quantity;
   }
   memory.demand.delete(corp);
+  if (memory.prices.size > 10_000) memory.prices.clear();
+  if (memory.noPlan.size > 2_000) memory.noPlan.clear();
+  if (memory.demand.size > 2_000) memory.demand.clear();
   note(plan, `Planned ${plan.targets.length} target(s), ${plan.jobs.length} job(s): ${plan.targets.map((t) => `${t.units}x${t.typeID} (${t.reason})`).join(", ") || "nothing needed"}.`);
   savePlan(plan);
   return plan;
@@ -911,7 +920,18 @@ function serviceRunningJobs(operation, bot, kit, plan) {
       keep.push(planJobID);
       continue;
     }
-    const delivered = deps.industry().deliverIndustryJob(deps.space().getActorSession(bot), job.industryJobID);
+    let delivered = null;
+    try {
+      delivered = deps.industry().deliverIndustryJob(deps.space().getActorSession(bot), job.industryJobID);
+    } catch (error) {
+      const msg = String(error && (error.message || error.errorMsg) || error);
+      if (/AlreadyCompleted|JobNotFound/i.test(msg)) {
+        finishJob(operation, kit, plan, job);
+        continue;
+      }
+      releaseJob(plan, job, "queued", `deliver failed: ${msg.slice(0, 120)}`);
+      continue;
+    }
     if (delivered && delivered.success === true) finishJob(operation, kit, plan, job);
     else keep.push(planJobID);
   }
@@ -974,7 +994,7 @@ function startProcure(operation, kit, items) {
 async function procure(operation, bot, kit, plan) {
   const items = (operation.procure || []).filter((item) => item.quantity > 0);
   const job = plan.jobs.find((entry) => entry.id === operation.chainJobID);
-  const character = deps.character().getCharacterRecord(bot.characterID) || {};
+  const character = readCharacter(bot.characterID);
   const dockedAt = positive(character.stationID || character.structureID);
   const inventory = require("./playerBotInventoryRuntime");
 
@@ -1088,7 +1108,7 @@ async function procure(operation, bot, kit, plan) {
 // ---------------------------------------------------------------- sales
 
 async function sellFinished(operation, bot, kit, plan) {
-  const character = deps.character().getCharacterRecord(bot.characterID) || {};
+  const character = readCharacter(bot.characterID);
   if (positive(character.stationID || character.structureID) === plan.hubStationID && isBotRun(plan.corporationID)) {
     const done = new Map();
     for (const target of plan.targets || []) {

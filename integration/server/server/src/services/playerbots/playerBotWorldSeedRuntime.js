@@ -85,7 +85,7 @@ function nextSeed() {
   const current = load();
   if (!normalizeSeed(current.nextSeed)) {
     current.nextSeed = randomSeed();
-    try { save(); } catch (_) { /* kept in memory until the next save */ }
+    try { writeSeedState(deps.repo()); } catch (_) { /* kept in memory until the next save */ }
   }
   return current.nextSeed;
 }

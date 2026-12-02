@@ -69,8 +69,9 @@ function calculateCapacitorUse(bot, shipID, modules) {
       // holds about 45 missiles, a large turret fewer than 100 rounds.
       let needed = 100;
       if (charge) {
-        const capacity = Number(fitting.getTypeAttributeValue(module.typeID, "capacity")) || 0;
-        const type = require("../inventory/itemTypeRegistry").resolveItemByTypeID(Number(charge.typeID)) || {};
+        const registry = require("../inventory/itemTypeRegistry");
+        const capacity = Number(fitting.getTypeAttributeValue(module.typeID, "capacity")) || Number((registry.resolveItemByTypeID(Number(module.typeID)) || {}).capacity) || 0;
+        const type = registry.resolveItemByTypeID(Number(charge.typeID)) || {};
         const volume = Number(type.volume) || 0;
         if (capacity > 0 && volume > 0) needed = Math.max(1, Math.min(100, Math.floor((capacity + 1e-9) / volume)));
       }
@@ -83,7 +84,9 @@ function calculateCapacitorUse(bot, shipID, modules) {
 }
 
 function buildCombatFitSnapshot(bot, entity, state = {}) {
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const charState = require("../character/characterState");
+  const readChar = charState.peekCharacterRecord || charState.readSharedCharacterRecord || charState.getCharacterRecord;
+  const character = (typeof readChar === "function" ? readChar(bot.characterID) : null) || {};
   const shipID = Number(entity && entity.itemID || character.shipID) || 0;
   const shipTypeID = Number(entity && entity.typeID || character.shipTypeID) || 0;
   if (!shipID || !shipTypeID) return { success: false, reason: "active-ship-not-found" };

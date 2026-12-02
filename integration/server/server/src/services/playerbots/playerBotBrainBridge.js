@@ -121,6 +121,12 @@ function listen() {
   } catch (_) { state.listening = false; }
 }
 
+function readCharacterRecord(characterID) {
+  const chars = require("../character/characterState");
+  const fn = chars.peekCharacterRecord || chars.readSharedCharacterRecord || chars.getCharacterRecord;
+  return (typeof fn === "function" ? fn(characterID) : null) || {};
+}
+
 function onLocalMessage(event) {
   state.stats.rawLocal += 1;
   const authorID = positive(event && event.authorCharacterID || event && event.entry && event.entry.characterID);
@@ -129,13 +135,13 @@ function onLocalMessage(event) {
   const roomSystem = positive((/_(\d+)$/.exec(String(event && event.roomName || "")) || [])[1]);
   let systemID = positive(event && event.solarSystemID) || roomSystem;
   if (!systemID && authorID) {
-    try { systemID = positive((require("../character/characterState").getCharacterRecord(authorID) || {}).solarSystemID); } catch (_) { systemID = 0; }
+    try { systemID = positive(readCharacterRecord(authorID).solarSystemID); } catch (_) { systemID = 0; }
   }
   state.stats.lastLocal = `${String(event && event.roomName || "?")} sys ${systemID} author ${authorID}`;
   if (!authorID || !systemID) return;
   // The system's recent local (players and bots), for the model's context.
   let authorName = String(event.entry && (event.entry.characterName || event.entry.name) || "");
-  if (!authorName) { try { authorName = String((require("../character/characterState").getCharacterRecord(authorID) || {}).characterName || authorID); } catch (_) { authorName = String(authorID); } }
+  if (!authorName) { try { authorName = String(readCharacterRecord(authorID).characterName || authorID); } catch (_) { authorName = String(authorID); } }
   const log = state.localLog.get(systemID) || [];
   log.push({ from: authorName, text: String(event.message || "").slice(0, 200) });
   while (log.length > LOCAL_LOG) log.shift();
@@ -166,6 +172,7 @@ function onLocalMessage(event) {
   if (Date.now() - Number(state.lastReplyBySystem.get(systemID) || 0) < REPLY_EVERY_MS) { state.stats.throttled = (state.stats.throttled || 0) + 1; return; }
   state.stats.replies = (state.stats.replies || 0) + 1;
   state.lastReplyBySystem.set(systemID, Date.now());
+  if (state.lastReplyBySystem.size > 5_000) state.lastReplyBySystem.delete(state.lastReplyBySystem.keys().next().value);
   const bot = candidates[Math.floor(Math.random() * candidates.length)];
   require("./playerBotChatRuntime")._testing.said.delete(positive(bot.characterID));
   require("./playerBotChatRuntime").onPlayerLocal(bot, { authorCharacterID: authorID, message: event.message, local }).catch(() => {});
@@ -181,8 +188,9 @@ function botsInSystem(systemID) {
     const characters = require("../character/characterState");
     const roster = typeof bots.getPlanningRoster === "function" ? bots.getPlanningRoster() : bots.listBots();
     const bySystem = new Map();
+    const readChar = characters.peekCharacterRecord || characters.readSharedCharacterRecord || characters.getCharacterRecord;
     for (const bot of roster) {
-      const where = positive((characters.getCharacterRecord(positive(bot.characterID)) || {}).solarSystemID);
+      const where = positive(((typeof readChar === "function" ? readChar(positive(bot.characterID)) : null) || {}).solarSystemID);
       if (!where) continue;
       if (!bySystem.has(where)) bySystem.set(where, []);
       bySystem.get(where).push(bot);
@@ -208,6 +216,7 @@ function onChannelMessage(event) {
   if (!bot) return;
   if (Date.now() - Number(state.lastPmByRoom.get(roomName) || 0) < PM_EVERY_MS) return;
   state.lastPmByRoom.set(roomName, Date.now());
+  if (state.lastPmByRoom.size > 5_000) state.lastPmByRoom.delete(state.lastPmByRoom.keys().next().value);
   require("./playerBotChatRuntime").onPrivateMessage(bot, { authorCharacterID: authorID, message: entry.message, roomName }).catch(() => {});
 }
 
@@ -225,7 +234,7 @@ function pollKillmails(now = Date.now()) {
   const from = Math.max(state.lastKillID + 1, highest - 499);
   state.lastKillID = highest;
   const bots = require("./playerBotRuntime");
-  const names = (id) => { try { return String((require("../character/characterState").getCharacterRecord(id) || {}).characterName || ""); } catch (_) { return ""; } };
+  const names = (id) => { try { return String(readCharacterRecord(id).characterName || ""); } catch (_) { return ""; } };
   for (let killID = from; killID <= highest; killID += 1) {
     let record;
     try { record = killmails.getKillmailRecord(killID); } catch (_) { record = null; }
@@ -249,6 +258,7 @@ function pollKillmails(now = Date.now()) {
       // A pod kill right after the ship loss is one loss, not two.
       const recent = now - Number(state.lastLossByBot.get(victimID) || 0) < 120_000;
       state.lastLossByBot.set(victimID, now);
+      if (state.lastLossByBot.size > 5_000) state.lastLossByBot.delete(state.lastLossByBot.keys().next().value);
       try { require("./playerBotFightBackRuntime").noteLoss(victimBot, killerID); } catch (_) { /* hunts are optional */ }
       noteEvent("loss", { characterID: victimID, killerCharacterID: killerID, killerName: names(killerID), systemID });
       if (!recent) require("./playerBotChatRuntime").onLoss(victimBot, { killerCharacterID: killerID, systemID }).catch(() => {});
@@ -405,7 +415,7 @@ function buildSnapshot() {
     if (out.length >= 300) break;
     const presence = space.getBotPresenceInfo(bot);
     if (!presence || !watched.has(positive(presence.solarSystemID))) continue;
-    const operation = operations.getOperation(bot.characterID);
+    const operation = typeof operations.peekOperation === "function" ? operations.peekOperation(bot.characterID) : operations.getOperation(bot.characterID);
     out.push({
       characterID: positive(bot.characterID),
       name: bot.characterName,
@@ -472,11 +482,13 @@ function applyCommands(commands) {
       const previous = state.gangCalls.get(positive(command.gangID)) || {};
       state.gangCalls.set(positive(command.gangID), { ...previous, until: Date.now() + BRAIN_CALL_MS,
         ...(command.type === "gang-primary" ? { primaryID: positive(command.targetEntityID) } : { retreat: command.retreat !== false }) });
+      if (state.gangCalls.size > 2_000) state.gangCalls.delete(state.gangCalls.keys().next().value);
       state.stats.commands += 1;
       continue;
     }
     if (command && command.type === "capital-commit") {
       state.capitalCalls.set(positive(command.corporationID), { commit: command.commit === true, until: Date.now() + BRAIN_CALL_MS * 5 });
+      if (state.capitalCalls.size > 2_000) state.capitalCalls.delete(state.capitalCalls.keys().next().value);
       state.stats.commands += 1;
       continue;
     }
@@ -489,6 +501,11 @@ function applyCommands(commands) {
       state.corpPriorities.set(positive(command.corporationID), {
         priorityIDs: command.priorityIDs.map(String).slice(0, 8), until: Date.now() + CORP_PRIORITY_MS,
       });
+      if (state.corpPriorities.size > 2_000) {
+        const nowMs = Date.now();
+        for (const [k, v] of state.corpPriorities) if (!v || v.until <= nowMs) state.corpPriorities.delete(k);
+        if (state.corpPriorities.size > 2_000) state.corpPriorities.delete(state.corpPriorities.keys().next().value);
+      }
       state.stats.commands += 1;
       continue;
     }
@@ -500,16 +517,37 @@ function applyCommands(commands) {
         const session = require("../chat/sessionRegistry").findSessionByCharacterID(positive(command.targetCharacterID));
         const scene = session && session._space && require("../../space/runtime").getSceneForSession(session);
         const ship = scene && scene.getShipEntityForSession(session);
-        if (ship) require("./playerBotFightBackRuntime").engage(bot, ship.itemID);
+        if (ship) {
+          const sysSec = Number((require("../../space/worldData").getSolarSystemByID(positive(scene.systemID)) || {}).security);
+          const targetID = positive(command.targetCharacterID);
+          let legal = Number.isFinite(sysSec) && sysSec < 0.45;
+          if (!legal && targetID) {
+            try {
+              const cw = require("../security/crimewatchState");
+              legal = cw.isCharacterCriminal(targetID) === true || cw.isCharacterSuspect(targetID) === true;
+            } catch (_) {}
+            if (!legal) {
+              try {
+                legal = require("./playerBotGrievanceRuntime").atWar(positive(bot.corporationID), positive(session.corporationID || session.corpid)) === true;
+              } catch (_) {}
+            }
+          }
+          if (legal) require("./playerBotFightBackRuntime").engage(bot, ship.itemID);
+        }
       } else if (command.type === "say" && command.text) {
         require("./playerBotChatRuntime")._testing.said.delete(positive(bot.characterID));
         require("./playerBotChatRuntime").say(bot, "brain", { text: String(command.text) }).catch(() => {});
       } else if (command.type === "assign" && WORK_KINDS.has(String(command.kind))) {
         state.preferredWork.set(positive(bot.characterID), { kind: String(command.kind), until: Date.now() + PREFERENCE_MS });
+        if (state.preferredWork.size > 5_000) {
+          const nowMs = Date.now();
+          for (const [k, v] of state.preferredWork) if (!v || v.until <= nowMs) state.preferredWork.delete(k);
+          if (state.preferredWork.size > 5_000) state.preferredWork.delete(state.preferredWork.keys().next().value);
+        }
       } else if (command.type === "recall") {
         // Pull a bot out of danger: stop the job and dock at home.
         const operations = require("./playerBotOperationRuntime");
-        const job = operations.getOperation(bot.characterID);
+        const job = typeof operations.peekOperation === "function" ? operations.peekOperation(bot.characterID) : operations.getOperation(bot.characterID);
         if (job && ["mine", "haul", "sell", "pi-collect", "gather", "trade-run"].includes(job.kind)) {
           operations.requestThreatRetreat(bot.characterID, 0, String(command.reason || "corp recall").slice(0, 80));
         }

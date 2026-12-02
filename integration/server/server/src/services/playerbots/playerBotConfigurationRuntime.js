@@ -40,6 +40,7 @@ function defaults() {
     rosterTarget,
     rosterCeiling: envInteger("EVEJS_PLAYER_BOTS_ROSTER_CEILING", MAX_ROSTER, 30, MAX_ROSTER),
     maxOnline,
+    liveBudget: envInteger("EVEJS_PLAYER_BOTS_LIVE_BUDGET", 300, 0, MAX_ONLINE),
     rosterSeedEnabled: process.env.EVEJS_PLAYER_BOTS_ROSTER_SEED_ENABLED === "1",
     // Off: while seeding is filling the roster, the director gives no pilot
     // new work, so new pilots arrive on a quiet server.
@@ -95,6 +96,7 @@ const BOUNDS = Object.freeze({
   rosterTarget: [30, MAX_ROSTER],
   rosterCeiling: [30, MAX_ROSTER],
   maxOnline: [1, MAX_ONLINE],
+  liveBudget: [0, MAX_ONLINE],
   directorLagLimitMs: [100, 10_000],
   directorCapFloor: [1, MAX_ROSTER],
   rosterSeedBatchSize: [1, ROSTER_SEED_SAFETY_LIMITS.batchSize],

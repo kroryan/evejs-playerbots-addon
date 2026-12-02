@@ -57,7 +57,12 @@ function distance(a, b) {
 }
 
 function size(typeID) {
-  try { return deps.hulls().hullSize(typeID) || 2; } catch (_) { return 2; }
+  try {
+    const s = deps.hulls().hullSize(typeID);
+    if (s > 0) return s;
+    if (require("./playerBotCapitalRuntime").isCapitalType(positive(typeID))) return 6;
+  } catch (_) {}
+  return 2;
 }
 
 function security(systemID) {
@@ -76,7 +81,9 @@ function outlaw(characterID) {
 
 function allied(bot, player) {
   const corporationID = positive(bot.corporationID);
-  const record = deps.characters().getCharacterRecord(positive(bot.characterID)) || {};
+  const chars = deps.characters();
+  const readChar = chars.peekCharacterRecord || chars.readSharedCharacterRecord || chars.getCharacterRecord;
+  const record = (typeof readChar === "function" ? readChar(positive(bot.characterID)) : null) || {};
   const allianceID = positive(record.allianceID);
   return (corporationID && corporationID === player.corporationID) || (allianceID && allianceID === player.allianceID);
 }
@@ -139,10 +146,17 @@ function scan(intruders, roster, now = Date.now()) {
     if (now - Number(lastReaction.get(key) || 0) < REACT_EVERY_MS) continue;
     const sec = security(mine.systemID);
     const lowOrNull = sec < 0.45;
-    const hostile = hostileCorp(mine.bot, biggest.player) || outlaw(biggest.characterID);
+    const isOutlaw = outlaw(biggest.characterID);
+    let isAtWar = false;
+    try { isAtWar = deps.grievance().atWar(positive(mine.bot.corporationID), biggest.player.corporationID) === true; } catch (_) { isAtWar = false; }
+    const hostile = hostileCorp(mine.bot, biggest.player) || isOutlaw || isAtWar;
     const dangerous = lowOrNull || hostile;
+    const legalOpenFire = lowOrNull || isOutlaw || isAtWar;
     let operation = null;
-    try { operation = deps.operations().getOperation(mine.bot.characterID); } catch (_) { operation = null; }
+    try {
+      const ops = deps.operations();
+      operation = typeof ops.peekOperation === "function" ? ops.peekOperation(mine.bot.characterID) : ops.getOperation(mine.bot.characterID);
+    } catch (_) { operation = null; }
     const isFighter = fighter(mine.bot, operation);
     // Strength on grid: hull sizes of armed friends near the threat vs the players' ships there.
     const corporationID = positive(mine.bot.corporationID);
@@ -152,7 +166,7 @@ function scan(intruders, roster, now = Date.now()) {
     const threatStrength = threats.filter((threat) => distance(threat.ship.position, biggest.ship.position) <= GRID_METERS)
       .reduce((sum, threat) => sum + threat.size, 0);
     const action = decide({ botSize: size(mine.entity.typeID), threatSize: biggest.size, friendlyStrength, threatStrength,
-      isFighter, mayOpenFire: lowOrNull || hostile, dangerous });
+      isFighter, mayOpenFire: legalOpenFire, dangerous });
     if (action === "watch") continue;
     lastReaction.set(key, now);
     stats.sighted += 1;
@@ -186,4 +200,4 @@ function scan(intruders, roster, now = Date.now()) {
   return reactions;
 }
 
-module.exports = { scan, decide, enabled, stats, SIGHT_METERS, _testing: { deps, lastReaction, distance } };
+module.exports = { scan, decide, enabled, stats, SIGHT_METERS, _testing: { deps, lastReaction, distance, size } };

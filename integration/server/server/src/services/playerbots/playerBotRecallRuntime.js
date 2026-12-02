@@ -41,13 +41,19 @@ function systemOfStation(stationID) {
   try { return positive((deps.world().getStationByID(positive(stationID)) || {}).solarSystemID); } catch (_) { return 0; }
 }
 
+function readCharacter(characterID) {
+  const chars = deps.characters();
+  const fn = chars.peekCharacterRecord || chars.readSharedCharacterRecord || chars.getCharacterRecord;
+  return (typeof fn === "function" ? fn(positive(characterID)) : null) || {};
+}
+
 // Where the bot would like to go: its corporation headquarters, else its home.
 function preferred(bot) {
   try {
     const home = deps.homeBase().getHomeBase(positive(bot.corporationID));
     if (home && positive(home.stationID)) return { stationID: positive(home.stationID), systemID: positive(home.systemID) || systemOfStation(home.stationID) };
   } catch (_) { /* no headquarters */ }
-  const record = deps.characters().getCharacterRecord(positive(bot.characterID)) || {};
+  const record = readCharacter(bot.characterID);
   const stationID = positive(record.homeStationID || record.cloneStationID || record.stationID || record.structureID);
   return stationID ? { stationID, systemID: systemOfStation(stationID) || positive(record.solarSystemID) } : null;
 }
@@ -120,10 +126,11 @@ function destination(bot) {
 function recallOne(bot) {
   const id = positive(bot.characterID);
   try { deps.operations().stopOperation(bot.characterName); } catch (_) { /* idle */ }
+  try { require("./playerBotIndustryCycleRuntime").stopCycle(bot.characterName); } catch (_) { /* no cycle */ }
   try { deps.director().clearAssignmentCooldowns(id); } catch (_) { /* nothing to clear */ }
   const stationID = destination(bot);
   if (!stationID) return false;
-  const record = deps.characters().getCharacterRecord(id) || {};
+  const record = readCharacter(id);
   if (positive(record.stationID || record.structureID) === stationID) return true;
   const session = deps.space().getActorSession(bot);
   const result = deps.transitions().jumpSessionToStation(session, stationID);

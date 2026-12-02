@@ -73,6 +73,12 @@ function positive(value) {
   return number > 0 ? number : 0;
 }
 
+function readCharacter(characterID) {
+  const chars = deps.characters();
+  const fn = chars.peekCharacterRecord || chars.readSharedCharacterRecord || chars.getCharacterRecord;
+  return (typeof fn === "function" ? fn(positive(characterID)) : null) || {};
+}
+
 function typeName(typeID) {
   return String((deps.registry().resolveItemByTypeID(positive(typeID)) || {}).name || "");
 }
@@ -193,17 +199,55 @@ function buyCapitals(roster, now = Date.now()) {
       const balance = corpBalance(corporationID);
       if (!(price > 0) || balance * (1 - RESERVE) < price * 3) continue;
       const pilot = pilots.find((bot) => {
-        try { return !deps.operations().getOperation(bot.characterID) && deps.operations()._testing.canUseRung(bot, rung); } catch (_) { return false; }
+        try {
+          const ops = deps.operations();
+          const busy = typeof ops.hasActiveOperation === "function" ? ops.hasActiveOperation(bot.characterID) : Boolean(ops.getOperation(bot.characterID));
+          return !busy && ops._testing.canUseRung(bot, rung);
+        } catch (_) { return false; }
       });
       if (!pilot) continue;
+      const transferAmount = Math.ceil(price * 1.1);
+      const corpWallet = deps.corpWallet();
+      const charWallet = deps.wallet();
+      if (typeof corpWallet.adjustCorporationWalletDivisionBalanceAsync === "function" && typeof charWallet.adjustCharacterBalanceAsync === "function") {
+        const keyBase = `playerbots.capital:${corporationID}:${positive(pilot.characterID)}:${kind}:${now}`;
+        void (async () => {
+          const taken = await corpWallet.adjustCorporationWalletDivisionBalanceAsync(corporationID, 1000, -transferAmount, { description: `Capital for ${pilot.characterName}`.slice(0, 100) }, { source: "playerbot-capital", idempotencyKey: `${keyBase}:debit` });
+          if (!taken || taken.success === false) return;
+          const credited = await charWallet.adjustCharacterBalanceAsync(pilot.characterID, transferAmount, { description: "Corporation capital purchase" }, { source: "playerbot-capital", idempotencyKey: `${keyBase}:credit` });
+          if (!credited || credited.success === false) {
+            await corpWallet.adjustCorporationWalletDivisionBalanceAsync(corporationID, 1000, transferAmount, { description: "Capital purchase refunded" }, { source: "playerbot-capital", idempotencyKey: `${keyBase}:refund-corp` }).catch(() => {});
+            return;
+          }
+          const started = deps.operations().startCapitalPurchase(pilot.characterName, rung);
+          if (!started || !started.success) {
+            await charWallet.adjustCharacterBalanceAsync(pilot.characterID, -transferAmount, { description: "Capital purchase cancelled" }, { source: "playerbot-capital", idempotencyKey: `${keyBase}:clawback` }).catch(() => {});
+            await corpWallet.adjustCorporationWalletDivisionBalanceAsync(corporationID, 1000, transferAmount, { description: "Capital purchase refunded" }, { source: "playerbot-capital", idempotencyKey: `${keyBase}:refund-fail` }).catch(() => {});
+            return;
+          }
+          entry.capitals.push({ pilotID: positive(pilot.characterID), kind, hullTypeID: positive(rung.hullTypeID), at: now });
+          try { deps.catalog().remember(pilot, "security", rung); } catch (_) { /* recognised later */ }
+          save();
+        })().catch(() => {});
+        bought += 1;
+        continue;
+      }
       // The corporation pays the pilot for the ship; the pilot buys it.
       try {
-        const taken = deps.corpWallet().adjustCorporationWalletDivisionBalance(corporationID, 1000, -Math.ceil(price * 1.1), { description: `Capital for ${pilot.characterName}`.slice(0, 100) });
+        const taken = corpWallet.adjustCorporationWalletDivisionBalance(corporationID, 1000, -transferAmount, { description: `Capital for ${pilot.characterName}`.slice(0, 100) });
         if (!taken || taken.success === false) continue;
-        deps.wallet().adjustCharacterBalance(pilot.characterID, Math.ceil(price * 1.1), { description: "Corporation capital purchase" });
+        const credited = charWallet.adjustCharacterBalance(pilot.characterID, transferAmount, { description: "Corporation capital purchase" });
+        if (credited && credited.success === false) {
+          try { corpWallet.adjustCorporationWalletDivisionBalance(corporationID, 1000, transferAmount, { description: "Capital purchase refunded" }); } catch (_) {}
+          continue;
+        }
       } catch (_) { continue; }
       const started = deps.operations().startCapitalPurchase(pilot.characterName, rung);
-      if (!started || !started.success) continue;
+      if (!started || !started.success) {
+        try { charWallet.adjustCharacterBalance(pilot.characterID, -transferAmount, { description: "Capital purchase cancelled" }); } catch (_) {}
+        try { corpWallet.adjustCorporationWalletDivisionBalance(corporationID, 1000, transferAmount, { description: "Capital purchase refunded" }); } catch (_) {}
+        continue;
+      }
       entry.capitals.push({ pilotID: positive(pilot.characterID), kind, hullTypeID: positive(rung.hullTypeID), at: now });
       try { deps.catalog().remember(pilot, "security", rung); } catch (_) { /* recognised later */ }
       save();
@@ -251,7 +295,7 @@ function commit(corporationID, systemID, purpose, strength = {}) {
   for (const cap of ready) {
     const bot = deps.bots().getBotByCharacterID(cap.pilotID);
     if (!bot) continue;
-    const record = deps.characters().getCharacterRecord(cap.pilotID) || {};
+    const record = readCharacter(cap.pilotID);
     if (positive(record.shipTypeID) !== cap.hullTypeID) continue;
     const job = deps.operations().getOperation(cap.pilotID);
     if (job && job.kind === "capital" && ["active", "holding"].includes(job.status)) continue;
@@ -300,7 +344,7 @@ function cynoRung() {
 }
 
 function hasCynoFit(bot) {
-  const shipID = positive((deps.characters().getCharacterRecord(positive(bot.characterID)) || {}).shipID);
+  const shipID = positive(readCharacter(bot.characterID).shipID);
   if (!shipID) return false;
   try {
     return (deps.fitting().getFittedModuleItems(positive(bot.characterID), shipID) || []).some((item) => /Cynosural Field Generator/.test(typeName(item.typeID)));
@@ -407,15 +451,17 @@ async function advanceCapital(operation, bot, kit) {
   // Capitals never go into high security space.
   const security = Number(require("../../space/worldData").getSolarSystemByID(goal)?.security ?? 0);
   if (security >= 0.45) return kit.finish(operation, "Capitals do not enter high security space.");
-  const here = positive((deps.characters().getCharacterRecord(positive(bot.characterID)) || {}).solarSystemID);
+  const here = positive(readCharacter(bot.characterID).solarSystemID);
   const state = deps.space().getSpaceState(bot);
   if (here !== goal) {
     const cyno = cynos.get(corporationID);
     if (cyno && cyno.systemID === goal && cyno.litAt && state.inSpace) {
       try {
         const session = deps.space().getActorSession(bot);
-        ensureFleet(bot, cyno.pilotID);
-        new (require("../ship/beyonceService"))().Handle_CmdJumpToFleetModuleBeacon([cyno.pilotID, 0, goal], session);
+        const cynoBot = deps.bots().getBotByCharacterID(cyno.pilotID);
+        if (cynoBot) ensureFleet(cynoBot, bot.characterID);
+        else ensureFleet(bot, cyno.pilotID);
+        getBeyonce().Handle_CmdJumpToFleetModuleBeacon([cyno.pilotID, 0, goal], session);
         kit.record(operation, `Jumped to the cyno in ${goal}.`);
         try {
           const fuel = (operation.fuelTypeID ||= positive((capitalRung(String(operation.capitalKind)) || { fitCargoPlan: [] }).fitCargoPlan.slice(-1)[0]?.typeID));
@@ -445,11 +491,17 @@ async function advanceCapital(operation, bot, kit) {
   return { delayMs: 3_000 };
 }
 
+let cachedBeyonce = null;
+function getBeyonce() {
+  return (cachedBeyonce ||= new (require("../ship/beyonceService"))());
+}
+
 function ensureFleet(bot, otherID) {
   const fleets = deps.fleetRuntime();
   const session = deps.space().getActorSession(bot);
   const mine = fleets.getFleetForCharacter(positive(bot.characterID));
-  if (mine && mine.members && mine.members.has(positive(otherID))) return;
+  const other = positive(otherID);
+  if (mine && (!other || other === positive(bot.characterID) || (mine.members && mine.members.has(other)))) return mine.fleetID;
   try {
     let fleetID = positive(mine && mine.fleetID);
     if (!fleetID) {
@@ -459,15 +511,19 @@ function ensureFleet(bot, otherID) {
       const fleet = fleets.getFleetByID(fleetID);
       if (fleet) fleet.playerBotOwned = true;
     }
-    fleets.inviteCharacter(session, fleetID, positive(otherID), null, null, null, { autoAccept: true });
+    if (other && other !== positive(bot.characterID)) {
+      fleets.inviteCharacter(session, fleetID, other, null, null, null, { autoAccept: true });
+    }
+    return fleetID;
   } catch (_) { /* jump falls back to gates */ }
+  return 0;
 }
 
 // Cyno: fly to the system, undock, light, hold until the capitals land.
 async function advanceCyno(operation, bot, kit) {
   const corporationID = positive(bot.corporationID);
   const goal = positive(operation.targetSystemID);
-  const here = positive((deps.characters().getCharacterRecord(positive(bot.characterID)) || {}).solarSystemID);
+  const here = positive(readCharacter(bot.characterID).solarSystemID);
   if (here !== goal) {
     const step = kit.travelToSystem(operation, bot, goal);
     if (step) return step;
@@ -479,6 +535,8 @@ async function advanceCyno(operation, bot, kit) {
   }
   const attached = deps.space().getActorSpace(bot);
   if (!attached || !attached.entity) return { delayMs: 5_000 };
+  // Cyno pilot must be in a fleet before lighting so cynosuralField registers a fleet beacon.
+  ensureFleet(bot, bot.characterID);
   if (activateByName(bot, attached, /Cynosural Field Generator/)) {
     const cyno = cynos.get(corporationID) || { pilotID: positive(bot.characterID), systemID: goal };
     if (!cyno.litAt) {
@@ -492,6 +550,11 @@ async function advanceCyno(operation, bot, kit) {
     cynos.delete(corporationID);
     return kit.finish(operation, "The cyno is done.");
   }
+  const createdAtMs = Date.parse(operation.createdAt || "") || Date.now();
+  if ((!lit || !lit.litAt) && Date.now() - createdAtMs > 5 * 60_000) {
+    cynos.delete(corporationID);
+    return kit.finish(operation, "Cyno failed to light within 5 minutes.");
+  }
   return { delayMs: 5_000 };
 }
 
@@ -504,9 +567,15 @@ function bridgeGang(corporationID, gang) {
   const bot = deps.bots().getBotByCharacterID(titan.pilotID);
   if (!bot) return false;
   try {
-    for (const member of gang.members) ensureFleet(bot, member.id);
-    ensureFleet(bot, cyno.pilotID);
-    new (require("../ship/beyonceService"))().Handle_CmdBridgeToFleetModuleBeacon([cyno.pilotID, 0, cyno.systemID], deps.space().getActorSession(bot));
+    const cynoBot = deps.bots().getBotByCharacterID(cyno.pilotID);
+    if (cynoBot) {
+      ensureFleet(cynoBot, bot.characterID);
+      for (const member of gang.members) ensureFleet(cynoBot, member.id);
+    } else {
+      for (const member of gang.members) ensureFleet(bot, member.id);
+      ensureFleet(bot, cyno.pilotID);
+    }
+    getBeyonce().Handle_CmdBridgeToFleetModuleBeacon([cyno.pilotID, 0, cyno.systemID], deps.space().getActorSession(bot));
     return true;
   } catch (_) { return false; }
 }

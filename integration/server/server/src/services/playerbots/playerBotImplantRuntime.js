@@ -58,9 +58,17 @@ function fitImplants(bot, kind, stationID) {
   const key = `${id}:${kind}`;
   if (!id || !IMPLANTS[kind] || !gmAssist() || helped.has(key) || !positive(stationID)) return 0;
   helped.set(key, Date.now());
+  if (helped.size > 5_000) helped.delete(helped.keys().next().value);
   const itemStore = require("../inventory/itemStore");
   const implants = require("../dogma/implants/implantRuntime");
   const usedSlots = new Set();
+  try {
+    const existing = typeof implants.getInstalledImplants === "function" ? implants.getInstalledImplants(id) : [];
+    for (const row of existing || []) {
+      const info = row && implants.getImplantTypeInfo(positive(row.typeID));
+      if (info && info.slot) usedSlots.add(info.slot);
+    }
+  } catch (_) {}
   let installed = 0;
   for (const name of IMPLANTS[kind]) {
     const typeID = typeIDByName(name);

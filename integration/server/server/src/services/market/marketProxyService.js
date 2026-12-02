@@ -3311,10 +3311,12 @@ function deliverSeedItemToCharacter(
   const grantOptions = Number(typeRecord && typeRecord.groupID) === 963
     ? { singleton: 0, individualItems: true }
     : {};
+  const deliveryOwnerID = normalizePositiveInteger(options && options.ownerID, 0) || characterID;
+  const deliveryFlagID = normalizePositiveInteger(options && options.flagID, 0) || ITEM_FLAGS.HANGAR;
   const grantResult = marketItemCustody.grantSeedItem({
-    ownerID: characterID,
+    ownerID: deliveryOwnerID,
     locationID: stationID,
-    flagID: ITEM_FLAGS.HANGAR,
+    flagID: deliveryFlagID,
     typeID: normalizePositiveInteger(typeID, 0),
     quantity: normalizePositiveInteger(quantity, 0),
     options: grantOptions,
@@ -3737,6 +3739,7 @@ async function executeSeedSellFillSagaUnlocked(
     }
 
     if (!saga.delivered) {
+      const corpDeliveryOwnerID = saga.buyerIsCorp ? normalizePositiveInteger(saga.buyerWalletID, 0) : 0;
       const deliveryResult = deliverSeedItemToCharacter(
         saga.buyerCharacterID,
         saga.destinationStationID,
@@ -3744,6 +3747,7 @@ async function executeSeedSellFillSagaUnlocked(
         saga.tradedQuantity,
         {
           notify: false,
+          ...(corpDeliveryOwnerID ? { ownerID: corpDeliveryOwnerID, flagID: ITEM_FLAGS.CORP_DELIVERIES } : {}),
           idempotencyKey: `${saga.operationKey}:inventory:deliver`,
         },
       );
@@ -4558,11 +4562,12 @@ async function executePlayerSellFillSagaUnlocked(
       if (leg.destinationItem) {
         continue;
       }
+      const corpDeliveryOwnerID = saga.buyerIsCorp ? normalizePositiveInteger(saga.buyerWalletID, 0) : 0;
       const moveResult = marketItemCustody.transferItem({
         item: leg.sourceItem,
-        ownerID: saga.buyerCharacterID,
+        ownerID: corpDeliveryOwnerID || saga.buyerCharacterID,
         locationID: saga.destinationStationID,
-        flagID: ITEM_FLAGS.HANGAR,
+        flagID: corpDeliveryOwnerID ? ITEM_FLAGS.CORP_DELIVERIES : ITEM_FLAGS.HANGAR,
         quantity: leg.quantity,
         orderID: saga.orderID,
         actor: saga.buyerCharacterID,

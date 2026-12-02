@@ -9,8 +9,11 @@ const space = () => require("./playerBotSpaceRuntime");
 const operations = () => require("./playerBotOperationRuntime");
 const combat = () => require("./playerBotCombatRuntime");
 const drones = () => require("../drone/droneRuntime");
-const character = (id) =>
-  require("../character/characterState").getCharacterRecord(id) || {};
+const character = (id) => {
+  const cs = require("../character/characterState");
+  const fn = cs.peekCharacterRecord || cs.readSharedCharacterRecord || cs.getCharacterRecord;
+  return (typeof fn === "function" ? fn(id) : null) || {};
+};
 function scopeKey(entity) {
   const value = scope.resolveEntityInteractionScope(entity);
   return value.valid
@@ -112,6 +115,19 @@ function classifyAttacker(entity) {
   if (entity.session._playerBotActor === true) return null;
   return { sourceKind: "player", attackerCharacterID: id };
 }
+function persistCoordinatorSnapshot(repo, state) {
+  repo.ensureTable("playerBots");
+  if (!repo.write("playerBots", "/_localDefense", state).success) {
+    throw new Error("LOCAL_DEFENSE_PERSIST_FAILED");
+  }
+  if (typeof repo.flushTableAsync === "function") {
+    try {
+      repo.flushTableAsync("playerBots");
+    } catch (err) {
+      if (err?.code !== "GAMESTORE_SAVE_CALL_REFUSED") throw err;
+    }
+  }
+}
 let coordinator;
 function core() {
   if (!coordinator) {
@@ -122,14 +138,7 @@ function core() {
       );
     coordinator = require("./playerBotLocalDefenseRuntime").createCoordinator({
       load: () => repo.read("playerBots", "/_localDefense").data,
-      save: (state) => {
-        repo.ensureTable("playerBots");
-        if (
-          !repo.write("playerBots", "/_localDefense", state).success ||
-          !repo.flushTableSync("playerBots")?.success
-        )
-          throw new Error("LOCAL_DEFENSE_PERSIST_FAILED");
-      },
+      save: (state) => persistCoordinatorSnapshot(repo, state),
       config: config.get,
       canAssist: (candidate, event) => {
         const actor = attached(candidate.characterID),
@@ -287,6 +296,7 @@ function supportFor(bot, target, scene) {
 function responderPool(settings, eventScene, eventTarget) {
   if (settings.responderIDs.length) return settings.responderIDs;
   const victimID = Number(eventTarget && eventTarget.session && eventTarget.session.characterID) || 0;
+  const victimCorp = victimID ? Number(character(victimID).corporationID || 0) : 0;
   const runtime = bots();
   const roster = typeof runtime.getPlanningRoster === "function" ? runtime.getPlanningRoster() : runtime.listBots();
   const out = [];
@@ -295,9 +305,9 @@ function responderPool(settings, eventScene, eventTarget) {
     if (!id || id === victimID || !["security", "piracy"].includes(bot.specialty)) continue;
     const presence = space().getBotPresenceInfo(bot);
     const systemID = (presence && presence.solarSystemID) ||
-      Number((require("../character/characterState").getCharacterRecord(id) || {}).solarSystemID) || 0;
+      Number(character(id).solarSystemID) || 0;
     if (systemID !== eventScene.systemID) continue;
-    if (victimID && !related(id, victimID)) continue;
+    if (victimID && (victimCorp <= 0 || Number(bot.corporationID || 0) !== victimCorp) && !related(id, victimID)) continue;
     out.push(id);
   }
   return out;
@@ -314,11 +324,20 @@ function candidates(eventScene, eventTarget, attackerID) {
     if (interrupts.isBusy(id) || interrupts.hasPending(id) || hasLease(id))
       continue;
     const presence = space().getBotPresenceInfo(bot);
+    const opMod = operations();
+    const cycMod = require("./playerBotIndustryCycleRuntime");
+    const peekOp = typeof opMod.peekOperation === "function" ? opMod.peekOperation(id) : opMod.getOperation(id);
+    const peekCyc = typeof cycMod.peekCycle === "function" ? cycMod.peekCycle(id) : cycMod.getCycle(id);
+    const hasActiveOp = typeof opMod.hasActiveOperation === "function"
+      ? opMod.hasActiveOperation(id)
+      : Boolean(peekOp && ["active", "holding"].includes(peekOp.status));
+    const hasActiveCyc = Boolean(peekCyc && (["active", "holding", "review"].includes(peekCyc.status) || peekCyc.pending));
     // Docked in the system with nothing to do: undock to help, as a corpmate
     // would; it joins the response on the next hit.
-    if (presence && presence.connected && !presence.inSpace && !operations().getOperation(id)) {
+    if (presence && presence.connected && !presence.inSpace && !hasActiveOp && !hasActiveCyc && Number(character(id).shipTypeID) !== 670) {
       if (Date.now() - Number(undockedToHelp.get(id) || 0) > 60_000) {
         undockedToHelp.set(id, Date.now());
+        if (undockedToHelp.size > 5_000) undockedToHelp.delete(undockedToHelp.keys().next().value);
         try { space().undock(bot, { allowOverCapacityDeparture: true }); } catch (_) { /* next hit */ }
       }
       continue;
@@ -329,12 +348,12 @@ function candidates(eventScene, eventTarget, attackerID) {
       presence.solarSystemID !== eventScene.systemID
     )
       continue;
-    const op = operations().getOperation(id),
+    const op = peekOp,
       role =
         op?.kind === "combat" && op.mode !== "piracy"
           ? "security"
           : bot.specialty;
-    const cycle = require("./playerBotIndustryCycleRuntime").getCycle(id);
+    const cycle = peekCyc;
     if (
       cycle &&
       (["active", "holding", "review"].includes(cycle.status) || cycle.pending)
@@ -379,7 +398,9 @@ function candidates(eventScene, eventTarget, attackerID) {
       scope: key,
       existingEscort:
         Number(
-          operations().getOperation(Number(eventTarget.session?.characterID))
+          (typeof opMod.peekOperation === "function"
+            ? opMod.peekOperation(Number(eventTarget.session?.characterID))
+            : opMod.getOperation(Number(eventTarget.session?.characterID)))
             ?.escortCharacterID,
         ) === id,
       onGrid: distance(actor.entity.position, eventTarget.position) <= 250000,
@@ -801,6 +822,7 @@ module.exports = {
   scopeKey,
   supportFor,
   cancelIncident,
+  _testing: { persistCoordinatorSnapshot, candidates, responderPool, undockedToHelp },
 };
 
 // Local defense applies in every system unless a list of systems is set.

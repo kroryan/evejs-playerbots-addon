@@ -256,7 +256,11 @@ function assignment(bot, shipTypeID = 0) {
   if (!entry) return null;
   let hull = positive(shipTypeID);
   if (!hull) {
-    try { hull = positive((require("../character/characterState").getCharacterRecord(positive(bot.characterID)) || {}).shipTypeID); } catch (_) { hull = 0; }
+    try {
+      const cs = require("../character/characterState");
+      const readRec = cs.peekCharacterRecord || cs.readSharedCharacterRecord || cs.getCharacterRecord;
+      hull = positive(((typeof readRec === "function" ? readRec(positive(bot.characterID)) : null) || {}).shipTypeID);
+    } catch (_) { hull = 0; }
   }
   const forHull = hull ? hullsOf(entry)[String(hull)] : null;
   return forHull || entry;
@@ -384,12 +388,12 @@ function twoAmmo(rung) {
     // of every gun of this type, kept inside 80% of the hold.
     const guns = rung.moduleTypeIDs.filter((typeID) => typeID === weapon).length;
     const perLoad = (() => {
-      const capacity = Number(fitting.getTypeAttributeValue(weapon, "capacity")) || 0;
+      const capacity = Number(fitting.getTypeAttributeValue(weapon, "capacity")) || Number((deps.registry().resolveItemByTypeID(weapon) || {}).capacity) || 0;
       const volume = Number((deps.registry().resolveItemByTypeID(close) || {}).volume) || 0;
       return capacity > 0 && volume > 0 ? Math.floor(capacity / volume) : 0;
     })();
     let want = total + 3 * guns * perLoad;
-    const hold = Number(fitting.getTypeAttributeValue(rung.hullTypeID, "capacity")) || 0;
+    const hold = Number(fitting.getTypeAttributeValue(rung.hullTypeID, "capacity")) || Number((deps.registry().resolveItemByTypeID(rung.hullTypeID) || {}).capacity) || 0;
     const unitVolume = Number((deps.registry().resolveItemByTypeID(close) || {}).volume) || 0;
     if (hold > 0 && unitVolume > 0) want = Math.max(total, Math.min(want, Math.floor(hold * 0.8 / unitVolume / Math.max(1, weaponTypes.length))));
     if (close === long) out.push({ typeID: close, quantity: want });

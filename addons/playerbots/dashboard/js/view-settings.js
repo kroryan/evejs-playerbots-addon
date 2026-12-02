@@ -12,6 +12,7 @@ const FIELDS = [
   ["rosterTarget", "Roster target", null, 30, 25000, 1, "Pilots to create. Seeding stops here.", "population"],
   ["rosterCeiling", "Roster ceiling", null, 30, 25000, 1, "Most pilots this configuration allows.", "population"],
   ["maxOnline", "Most pilots online", null, 1, 25000, 1, "Pilots holding a session at once. Working pilots out of sight need none between steps, so the roster and the work can be larger.", "population"],
+  ["liveBudget", "Live budget (out of sight)", null, 0, 25000, 1, "Working pilots kept live in space even when no player is nearby. 0 lets all out-of-sight bots run on paper.", "population"],
   ["connectionWindowHours", "Online rotation (hours)", ["connectionWindowMs", 3_600_000], 0.083333333, 168, "any", "How long a group stays online before the next takes over.", "population"],
   ["maxPerSystem", "Most pilots per system", null, 1, 300, 1, "Stops pilots entering space in a full system; the director moves residents out.", "population"],
   ["directorLagLimitMs", "Director lag limit (ms)", null, 100, 10000, 1, "The director gives out fewer jobs while tick lag stays above this, and more while it stays under 40% of it.", "work"],
@@ -82,7 +83,7 @@ function checkHtml(key, label, detail = "") {
 }
 
 function group(id) {
-  return FIELDS.filter((field) => field[7] === id).map(fieldHtml).join("");
+  return FIELDS.filter((field) => field[7] === id && (field[0] !== "liveBudget" || Object.hasOwn(saved, "liveBudget"))).map(fieldHtml).join("");
 }
 
 function seedText(seed, roster) {

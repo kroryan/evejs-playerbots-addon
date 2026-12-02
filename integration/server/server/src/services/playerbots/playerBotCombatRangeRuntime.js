@@ -33,14 +33,29 @@ const BAD_CHARGE_MS = 5 * 60_000;
 const loads = new Map(); // moduleID -> { chargeTypeID, at, characterID, shipID, flagID }
 const badCharges = new Map(); // `${moduleID}:${chargeTypeID}` -> until ms
 
+const MAX_CACHE_ENTRIES = 2_000;
+
+function trimByAgeAndSize(map, maxAgeMs, now = Date.now(), maxSize = MAX_CACHE_ENTRIES) {
+  if (map.size <= maxSize) return;
+  const cutoff = now - maxAgeMs;
+  for (const [k, v] of map) {
+    const at = typeof v === "number" ? v : Number(v && v.at);
+    if (!Number.isFinite(at) || at < cutoff) map.delete(k);
+  }
+  while (map.size > maxSize) map.delete(map.keys().next().value);
+}
+
 function requestLoad(bot, session, shipID, module, option) {
   if (!dogma) dogma = new (require("../dogma/dogmaService"))();
   dogma.Handle_LoadAmmo([shipID, [positive(module.itemID)], [option.chargeItemID], shipID], session);
-  loads.set(positive(module.itemID), { chargeTypeID: option.chargeTypeID, at: Date.now(), characterID: positive(bot.characterID), shipID, flagID: module.flagID });
+  const now = Date.now();
+  loads.set(positive(module.itemID), { chargeTypeID: option.chargeTypeID, at: now, characterID: positive(bot.characterID), shipID, flagID: module.flagID });
+  trimByAgeAndSize(loads, LOAD_CHECK_MS * 2, now);
   // Ammunition spent (a full load per reload) for the War economy page.
   try {
-    const capacity = Number(deps.fitting().getTypeAttributeValue(positive(module.typeID), "capacity")) || 0;
-    const volume = Number((require("../inventory/itemTypeRegistry").resolveItemByTypeID(option.chargeTypeID) || {}).volume) || 0;
+    const registry = require("../inventory/itemTypeRegistry");
+    const capacity = Number(deps.fitting().getTypeAttributeValue(positive(module.typeID), "capacity")) || Number((registry.resolveItemByTypeID(positive(module.typeID)) || {}).capacity) || 0;
+    const volume = Number((registry.resolveItemByTypeID(option.chargeTypeID) || {}).volume) || 0;
     const units = capacity > 0 && volume > 0 ? Math.floor(capacity / volume) : 1;
     require("./playerBotWarEconomyRuntime").recordAmmo(positive(bot.characterID), option.chargeTypeID, units);
   } catch (_) { /* tracking is best effort */ }
@@ -193,8 +208,9 @@ function profile(bot, shipID, entity = null) {
     hasTurrets: stats.some((entry) => !entry.missile),
     hasMissiles: stats.some((entry) => entry.missile),
   });
-  profiles.set(key, { at: Date.now(), signature, profile: result });
-  if (profiles.size > 6_000) profiles.delete(profiles.keys().next().value);
+  const now = Date.now();
+  profiles.set(key, { at: now, signature, profile: result });
+  trimByAgeAndSize(profiles, CACHE_MS, now);
   return result;
 }
 
@@ -243,7 +259,12 @@ function pickAmmo(bot, attached, distance) {
   const shipID = positive(attached.entity.itemID);
   // Empty guns first (a reload after the cargo ran dry, or a fresh fit).
   const refilled = loadEmptyWeapons(bot, attached.session, shipID, Math.max(1_000, Number(distance) || 15_000));
-  if (refilled) { lastSwap.set(characterID, Date.now()); return refilled; }
+  if (refilled) {
+    const now = Date.now();
+    lastSwap.set(characterID, now);
+    trimByAgeAndSize(lastSwap, SWAP_EVERY_MS, now);
+    return refilled;
+  }
   const current = profile(bot, shipID, attached.entity);
   if (!current || !current.hasTurrets) return 0;
   const ship = snapshotFor(bot, shipID);
@@ -269,7 +290,9 @@ function pickAmmo(bot, attached, distance) {
     } catch (_) { /* the next pass retries */ }
   }
   if (swapped) {
-    lastSwap.set(characterID, Date.now());
+    const now = Date.now();
+    lastSwap.set(characterID, now);
+    trimByAgeAndSize(lastSwap, SWAP_EVERY_MS, now);
     profiles.delete(`${characterID}:${shipID}`);
   }
   return swapped;

@@ -27,6 +27,13 @@ const deps = {
   operations: lazy("./playerBotOperationRuntime"),
 };
 const fought = new Map(); // "systemID:corpA:corpB" -> at
+function pruneFought(now = Date.now()) {
+  if (fought.size <= 5_000) return;
+  for (const [key, at] of fought) {
+    if (now - at > FIGHT_COOLDOWN_MS) fought.delete(key);
+  }
+  while (fought.size > 5_000) fought.delete(fought.keys().next().value);
+}
 
 function positive(value) {
   const number = Math.trunc(Number(value) || 0);
@@ -35,7 +42,9 @@ function positive(value) {
 
 // What one pilot brings: DPS and hit points of its current ship.
 function strength(bot) {
-  const record = deps.characters().getCharacterRecord(positive(bot.characterID)) || {};
+  const chars = deps.characters();
+  const readChar = chars.peekCharacterRecord || chars.readSharedCharacterRecord || chars.getCharacterRecord;
+  const record = (typeof readChar === "function" ? readChar(positive(bot.characterID)) : null) || {};
   const shipID = positive(record.shipID);
   let dps = 0;
   let hp = 0;
@@ -43,6 +52,30 @@ function strength(bot) {
     const profile = deps.ranges().profile(bot, shipID) || {};
     dps = (profile.weapons || []).reduce((sum, weapon) => sum + (Number(weapon.dps) || 0), 0);
   } catch (_) { dps = 0; }
+  if (shipID) {
+    try {
+      const store = require("../inventory/itemStore");
+      const fitting = require("../fitting/liveFittingState");
+      const drones = store.listCharacterItems(positive(bot.characterID), { locationID: shipID, flagID: store.ITEM_FLAGS.DRONE_BAY }) || [];
+      let droneUnits = 0;
+      let weightedDps = 0;
+      for (const d of drones) {
+        const units = Math.max(1, Number(d.stacksize ?? d.quantity) || 1);
+        const dmg = (Number(fitting.getTypeAttributeValue(positive(d.typeID), "emDamage")) || 0) +
+          (Number(fitting.getTypeAttributeValue(positive(d.typeID), "thermalDamage")) || 0) +
+          (Number(fitting.getTypeAttributeValue(positive(d.typeID), "kineticDamage")) || 0) +
+          (Number(fitting.getTypeAttributeValue(positive(d.typeID), "explosiveDamage")) || 0);
+        const mult = Number(fitting.getTypeAttributeValue(positive(d.typeID), "damageMultiplier")) || 1;
+        const speedMs = Math.max(1_000, Number(fitting.getTypeAttributeValue(positive(d.typeID), "speed")) || 4_000);
+        if (dmg > 0) {
+          const capped = Math.min(units, 5);
+          weightedDps += (dmg * mult / (speedMs / 1000)) * capped;
+          droneUnits += capped;
+        }
+      }
+      if (droneUnits > 0) dps += (weightedDps / droneUnits) * Math.min(5, droneUnits);
+    } catch (_) {}
+  }
   try {
     const snapshot = deps.fittingRuntime().getShipFittingSnapshot(positive(bot.characterID), shipID, { assumeActiveShipModules: true, reason: "playerbot.paper-fight" }) || {};
     const attributes = snapshot.shipAttributes || {};
@@ -146,7 +179,9 @@ async function engage(bot, operation) {
     const sideA = alive(ours);
     const sideB = alive(theirs);
     if (!sideA.length || !sideB.length) continue;
-    fought.set(key, Date.now());
+    const now = Date.now();
+    fought.set(key, now);
+    pruneFought(now);
     const losses = resolve(sideA.map(strength), sideB.map(strength));
     for (const { victim } of losses) {
       dead.add(positive(victim.bot.characterID));
@@ -164,7 +199,6 @@ async function engage(bot, operation) {
       attackerShipTypeID: positive(killer && killer.shipTypeID),
     });
   }
-  if (fought.size > 5_000) fought.delete(fought.keys().next().value);
   return lost;
 }
 
@@ -185,4 +219,4 @@ function markLost(victim, caller, callerOperation) {
   } catch (_) { /* its patrol ends on its own timer */ }
 }
 
-module.exports = { engage, _testing: { resolve, deps, fought } };
+module.exports = { engage, _testing: { resolve, strength, deps, fought, pruneFought } };

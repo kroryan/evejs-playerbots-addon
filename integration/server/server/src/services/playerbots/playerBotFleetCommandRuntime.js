@@ -115,6 +115,12 @@ function warn(message) {
   try { deps.logger().warn(`[PlayerBots] Fleet duty: ${message}`); } catch { /* logging is best effort */ }
 }
 
+function readCharacter(characterID) {
+  const chars = deps.characters();
+  const fn = chars.peekCharacterRecord || chars.readSharedCharacterRecord || chars.getCharacterRecord;
+  return (typeof fn === "function" ? fn(characterID) : null) || {};
+}
+
 // ------------------------------------------------------------- doctrine store
 
 let repository = null;
@@ -286,7 +292,7 @@ function readCommander(commanderID) {
   const id = positive(commanderID);
   const session = id ? deps.sessionRegistry().findSessionByCharacterID(id) : null;
   if (!session) return { online: false, characterID: id };
-  const character = deps.characters().getCharacterRecord(id) || {};
+  const character = readCharacter(id);
   const isBot = isBotID(id);
   // A bot's character record is kept current by its own pilot; a person's
   // session is.
@@ -349,7 +355,7 @@ function listItemsAtLocation(itemStore, charID, locationID, flagID = null, typeI
 }
 
 function shipItems(bot) {
-  const character = deps.characters().getCharacterRecord(bot.characterID) || {};
+  const character = readCharacter(bot.characterID);
   const shipID = positive(character.shipID);
   return { character, shipID, items: shipID ? listItemsAtLocation(deps.itemStore(), bot.characterID, shipID) : [] };
 }
@@ -591,7 +597,7 @@ function idleRecruits(fleetType, corporationID, systemID, taken) {
   for (const bot of deps.playerBots().listBots()) {
     const id = positive(bot.characterID);
     if (taken.has(id) || positive(bot.corporationID) !== positive(corporationID) || !availableForFleet(bot)) continue;
-    const character = deps.characters().getCharacterRecord(id) || {};
+    const character = readCharacter(id);
     if (positive(character.solarSystemID) !== positive(systemID) || !positive(character.stationID || character.structureID)) continue;
     const current = operations.getOperation(id);
     if (current && (["active", "holding", "review"].includes(current.status) || current.pending)) continue;
@@ -604,7 +610,7 @@ function idleRecruits(fleetType, corporationID, systemID, taken) {
 }
 
 function isSuperHauler(characterID) {
-  const character = deps.characters().getCharacterRecord(positive(characterID)) || {};
+  const character = readCharacter(positive(characterID));
   try {
     return require("./playerBotTransportHulls").isSuperHauler(character.shipTypeID);
   } catch {
@@ -631,7 +637,7 @@ function escortRecruits(corporationID, systemID, taken) {
     const id = positive(bot.characterID);
     if (taken.has(id) || positive(bot.corporationID) !== positive(corporationID) || !availableForFleet(bot)) continue;
     if (!shipFitsJob(bot, "escort").ok) continue;
-    const character = deps.characters().getCharacterRecord(id) || {};
+    const character = readCharacter(id);
     const hops = jumpsBetween(character.solarSystemID, systemID);
     if (!Number.isFinite(hops) || hops > ESCORT_RECRUIT_JUMPS) continue;
     const current = operations.getOperation(id);
@@ -660,7 +666,7 @@ function formEscortFleets(active, taken, settings) {
     const corporationID = positive(operation.corporationID);
     const commanderID = positive(operation.characterID);
     if (!corporationID || taken.has(commanderID) || !isSuperHauler(commanderID)) continue;
-    const character = deps.characters().getCharacterRecord(commanderID) || {};
+    const character = readCharacter(commanderID);
     if (!positive(character.stationID || character.structureID)) continue;
     // Unseen, the haul goes on paper (quiet travel); an escort would keep it live.
     if (unseenSystem(character.solarSystemID)) continue;
@@ -711,7 +717,7 @@ function formBotFleets() {
       ? commanderScore(right.bot) - commanderScore(left.bot)
       : (Date.parse(left.operation.createdAt || "") || 0) - (Date.parse(right.operation.createdAt || "") || 0));
     const leader = ranked[0];
-    const commanderCharacter = deps.characters().getCharacterRecord(leader.bot.characterID) || {};
+    const commanderCharacter = readCharacter(leader.bot.characterID);
     const systemID = group.fleetType === "mining"
       ? positive(deps.worldData().getStationByID(group.place)?.solarSystemID) || positive(commanderCharacter.solarSystemID)
       : group.place;
@@ -727,7 +733,7 @@ function formBotFleets() {
 }
 
 function commanderScore(bot) {
-  const character = deps.characters().getCharacterRecord(bot.characterID) || {};
+  const character = readCharacter(bot.characterID);
   const typeID = positive(character.shipTypeID);
   const fitting = deps.fitting();
   return (Number(fitting.getTypeAttributeValue(typeID, "fleetHangarCapacity")) || 0) * 10 +
@@ -890,7 +896,7 @@ function commanderShouldWait(commanderID, phase, key = "") {
   if (!entry || !limits[phase]) return false;
   const fleet = deps.fleetRuntime().getFleetByID(entry.fleetID);
   if (!fleet) return false;
-  const commander = deps.characters().getCharacterRecord(positive(commanderID)) || {};
+  const commander = readCharacter(positive(commanderID));
   const commanderStationID = positive(commander.stationID || commander.structureID);
   const commanderSystemID = positive(commander.solarSystemID);
   const operations = deps.operations();
@@ -898,7 +904,7 @@ function commanderShouldWait(commanderID, phase, key = "") {
     if (id === positive(commanderID)) return false;
     const duty = operations.getOperation(id);
     if (!duty || duty.kind !== "fleet-duty" || !["active", "holding"].includes(duty.status) || duty.withdrawing) return false;
-    const pilot = deps.characters().getCharacterRecord(id) || {};
+    const pilot = readCharacter(id);
     const pilotStationID = positive(pilot.stationID || pilot.structureID);
     return phase === "undock"
       ? !commanderStationID || pilotStationID !== commanderStationID
@@ -1016,7 +1022,7 @@ function refitFor(doctrine, bot, state, previous) {
   state.refitAttempts += 1;
   let result;
   if (fittingID) {
-    const character = deps.characters().getCharacterRecord(doctrine.commanderID) || {};
+    const character = readCharacter(doctrine.commanderID);
     const requester = {
       characterID: doctrine.commanderID,
       corporationID: positive(character.corporationID),
@@ -1347,7 +1353,7 @@ async function advanceFleetDuty(operation, bot, kit) {
   // Reading a pilot's space state attaches its ship to the scene it is in.
   // In the middle of a gate jump that would pull it back into the old
   // system, so a pilot already on a route to the FC is left to the route.
-  const character = deps.characters().getCharacterRecord(bot.characterID) || {};
+  const character = readCharacter(bot.characterID);
   const botSession = deps.space().getActorSession(bot);
   const botSystemID = positive(character.solarSystemID || botSession && (botSession.solarsystemid2 || botSession.solarsystemid));
   const onRoute = botSystemID !== commander.systemID && Boolean(operation.routeTaskID) &&
@@ -1505,7 +1511,7 @@ function nearestStation(bot) {
     const found = deps.combatRuntime().findNearestRepairStation(bot, 5, { excludeJita: true });
     if (found && found.success && positive(found.stationID)) return positive(found.stationID);
   } catch { /* local stations below */ }
-  const character = deps.characters().getCharacterRecord(bot.characterID) || {};
+  const character = readCharacter(bot.characterID);
   const world = deps.worldData();
   const stations = typeof world.getStationsForSystem === "function" ? world.getStationsForSystem(positive(character.solarSystemID)) || [] : [];
   return positive(stations[0] && (stations[0].stationID || stations[0].itemID));
@@ -1576,7 +1582,8 @@ async function repairDocked(bot) {
 // the time it overlaps the FC's trip. It ends with the FC's trip, or early
 // (with its share so far) when a player comes near or the pilot leaves.
 function fcPaperTrip(commanderID, fleetType) {
-  const work = deps.operations().getOperation(positive(commanderID));
+  const ops = deps.operations();
+  const work = typeof ops.peekOperation === "function" ? ops.peekOperation(positive(commanderID)) : ops.getOperation(positive(commanderID));
   if (!work || !["active", "holding"].includes(work.status) || !work.simTrip) return null;
   if (fleetType === "mining" && work.kind === "mine" && work.stage === "sim-mining") return { work, sim: work.simTrip, kind: "mining" };
   if ((fleetType === "combat" || fleetType === "escort") && work.kind === "combat" && work.stage === "sim-patrol") return { work, sim: work.simTrip, kind: "combat" };
@@ -1586,7 +1593,7 @@ function fcPaperTrip(commanderID, fleetType) {
 async function paperShare(operation, bot, commanderID, fleetType, kit) {
   const now = Date.now();
   const share = operation.paperShare;
-  const character = deps.characters().getCharacterRecord(bot.characterID) || {};
+  const character = readCharacter(bot.characterID);
   const seenHere = !unseenSystem(character.solarSystemID);
   if (share) {
     if (now < Number(share.endsAt) && !seenHere && fcPaperTrip(commanderID, fleetType)) {
@@ -1633,7 +1640,7 @@ async function settlePaperShare(operation, bot, kit, cutShort) {
   const now = Date.now();
   const span = Math.max(1, Number(share.endsAt) - Number(share.startedAt));
   const fraction = Math.min(1, Math.max(0, (now - Number(share.startedAt)) / span));
-  const character = deps.characters().getCharacterRecord(bot.characterID) || {};
+  const character = readCharacter(bot.characterID);
   if (positive(character.shipID) !== positive(share.shipID)) {
     kit.record(operation, "The paper share ended without a payout: the pilot changed ships.");
     await saveFleetKit(kit, operation);
@@ -2050,9 +2057,10 @@ function weaponReach(bot, shipID) {
 }
 
 let dogma = null;
-function fireWeapons(bot, attached, targetID) {
+function fireWeapons(bot, attached, targetID, mode = null) {
   const target = attached && attached.scene ? attached.scene.getEntityByID(targetID) : null;
-  const volley = target ? fitDoctrines()?.engageCombatStep(bot, { session: attached.session, scene: attached.scene, entity: attached.entity, target, space: null, noManeuver: true, mode: "war" }) : null;
+  const resolvedMode = mode || (target && target.session ? "war" : "security");
+  const volley = target ? fitDoctrines()?.engageCombatStep(bot, { session: attached.session, scene: attached.scene, entity: attached.entity, target, space: null, noManeuver: true, mode: resolvedMode }) : null;
   if (volley) return volley.firing;
   const { entity, session } = attached;
   const shipID = positive(entity.itemID);
@@ -2227,7 +2235,7 @@ function listCommanderFittings(commanderID) {
   const rows = [];
   try {
     const store = require("../../_secondary/fitting/fittingStore");
-    const character = deps.characters().getCharacterRecord(commanderID) || {};
+    const character = readCharacter(commanderID);
     const owners = [positive(commanderID), positive(character.corporationID), positive(character.allianceID)].filter(Boolean);
     for (const ownerID of owners) {
       for (const fit of Object.values(store.getOwnerFittings(ownerID) || {})) {
@@ -2247,7 +2255,7 @@ function listCommanderFittings(commanderID) {
 }
 
 function locationOf(characterID, names) {
-  const character = deps.characters().getCharacterRecord(characterID) || {};
+  const character = readCharacter(characterID);
   const session = deps.sessionRegistry().findSessionByCharacterID(characterID);
   const stationID = positive(session && (session.stationID || session.stationid || session.structureID || session.structureid) ||
     character.stationID || character.structureID);
@@ -2296,7 +2304,7 @@ function getOverview(options = {}) {
     const commanderID = commanderOfFleet(fleet);
     if (!commanderID) continue;
     const doctrine = doctrineFor(commanderID);
-    const commanderCharacter = deps.characters().getCharacterRecord(commanderID) || {};
+    const commanderCharacter = readCharacter(commanderID);
     const commanderLocation = locationOf(commanderID, names);
     const hangar = fleetHangarInfo(commanderLocation.shipID, commanderLocation.shipTypeID);
     const chosen = doctrine.botIDs ? new Set(doctrine.botIDs) : null;
@@ -2305,7 +2313,7 @@ function getOverview(options = {}) {
       const location = locationOf(characterID, names);
       const row = {
         characterID,
-        name: String(bot && bot.characterName || deps.characters().getCharacterRecord(characterID)?.characterName || `Pilot ${characterID}`),
+        name: String(bot && bot.characterName || readCharacter(characterID).characterName || `Pilot ${characterID}`),
         isBot: Boolean(bot),
         isCommander: characterID === commanderID,
         specialty: bot ? String(bot.specialty || "") : "",

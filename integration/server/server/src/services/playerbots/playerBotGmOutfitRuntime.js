@@ -53,6 +53,12 @@ function positive(value) {
   return number > 0 ? number : 0;
 }
 
+function readCharacter(characterID) {
+  const chars = deps.characters();
+  const fn = chars.peekCharacterRecord || chars.readSharedCharacterRecord || chars.getCharacterRecord;
+  return (typeof fn === "function" ? fn(positive(characterID)) : null) || {};
+}
+
 function hash(value) {
   let h = 2166136261;
   for (const char of String(value)) {
@@ -136,7 +142,7 @@ function plan(bot) {
   if (!enabled() || !bot) return null;
   const id = positive(bot.characterID);
   if (Date.now() - Number(tried.get(id) || 0) < RETRY_MS) return null;
-  const character = deps.characters().getCharacterRecord(id) || {};
+  const character = readCharacter(id);
   const stationID = positive(character.stationID || character.structureID);
   if (!stationID) return null;
   // Near players pilots are "real": no GM help.
@@ -197,9 +203,13 @@ async function charge(bot, amount, reason) {
       const corporationID = positive(bot.corporationID);
       const available = Number(corpWallet.getCorporationWalletBalance(corporationID, 1000)) || 0;
       const take = Math.min(available, rest);
-      if (take >= 1 && typeof corpWallet.adjustCorporationWalletDivisionBalance === "function") {
-        await corpWallet.adjustCorporationWalletDivisionBalance(corporationID, 1000, -take, { description: reason.slice(0, 100) });
-        paid += take;
+      if (take >= 1) {
+        const debit = typeof corpWallet.adjustCorporationWalletDivisionBalanceAsync === "function"
+          ? await corpWallet.adjustCorporationWalletDivisionBalanceAsync(corporationID, 1000, -take, { description: reason.slice(0, 100) }, { source: "playerbot-gm-outfit", idempotencyKey: `playerbots.gm-outfit-corp:${corporationID}:${id}:${Date.now()}` })
+          : typeof corpWallet.adjustCorporationWalletDivisionBalance === "function"
+            ? corpWallet.adjustCorporationWalletDivisionBalance(corporationID, 1000, -take, { description: reason.slice(0, 100) })
+            : null;
+        if (debit && debit.success !== false) paid += take;
       }
     } catch (_) { /* the corp could not pay the rest; the ship still comes */ }
   }
@@ -209,7 +219,7 @@ async function charge(bot, amount, reason) {
 // What a catalog fit lacks across the ship, its bays, cargo and the hangar.
 function missingParts(bot, rung, stationID) {
   const store = deps.itemStore();
-  const character = deps.characters().getCharacterRecord(positive(bot.characterID)) || {};
+  const character = readCharacter(bot.characterID);
   const have = new Map();
   const count = (items) => {
     for (const item of items || []) {

@@ -385,7 +385,12 @@ function step(bot, targetEntityID, options = {}) {
   try { attached = deps.space().getActorSpace(bot); } catch (_) { return { handled: false }; }
   if (!attached || !attached.entity || !attached.session || !attached.scene) return { handled: false };
   const every = stepInterval(bot, attached.scene);
-  if (!options.force && Date.now() - Number(lastStep.get(key) || 0) < every) return { handled: true, throttled: true };
+  if (!options.force && Date.now() - Number(lastStep.get(key) || 0) < every) {
+    let tacticalAiOn = false;
+    try { tacticalAiOn = require("./playerBotFitDoctrines").isEnabled() === true; } catch (_) { tacticalAiOn = false; }
+    if (tacticalAiOn) return { handled: false, throttled: true };
+    return { handled: true, throttled: true };
+  }
   lastStep.set(key, Date.now());
   if (lastStep.size > 20_000) lastStep.clear();
   const target = attached.scene.getEntityByID(targetID);
@@ -439,7 +444,8 @@ function step(bot, targetEntityID, options = {}) {
     let fired = 0;
     const onlyMissiles = profile && profile.weapons.length && profile.weapons.every((weapon) => weapon.missile);
     if (!onlyMissiles || missileWillReach(attached, target, profile, distance)) {
-      try { fired = deps.fleet()._combatKit.fireWeapons(bot, attached, targetID); } catch (_) { fired = 0; }
+      const combatMode = options.mode || (target && target.session ? "war" : "security");
+      try { fired = deps.fleet()._combatKit.fireWeapons(bot, attached, targetID, combatMode); } catch (_) { fired = 0; }
     }
     if (fired && profile) noteIncoming(targetID, positive(bot.characterID), profile.weapons.reduce((sum, weapon) => sum + (Number(weapon.dps) || 0), 0));
     let drones = deps.combat().getControlledCombatDrones(attached.scene, attached.entity.itemID);

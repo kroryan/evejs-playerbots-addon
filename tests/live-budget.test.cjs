@@ -11,15 +11,18 @@ const path = require("node:path");
 const BOTS = path.join(__dirname, "../integration/server/server/src/services/playerbots");
 const { _testing: budget } = require(path.join(BOTS, "playerBotLiveBudgetRuntime.js"));
 
-test("live budget: starts at the configured size, grows with headroom, shrinks under load", () => {
+test("live budget: treats configured start as a true ceiling, backs off under load, recovers up to the cap, and 0 disables", () => {
   const limits = { start: 1500, maxP95: 600, maxHeap: 78, maxOnline: 5000 };
   assert.equal(budget.nextTarget(null, { p95: 0, heapPercent: 40 }, limits), 1500);
-  assert.ok(budget.nextTarget(1500, { p95: 50, heapPercent: 40 }, limits) > 1500);
+  assert.equal(budget.nextTarget(1500, { p95: 50, heapPercent: 40 }, limits), 1500);
   assert.equal(budget.nextTarget(1500, { p95: 900, heapPercent: 40 }, limits), 1050);
   assert.equal(budget.nextTarget(1500, { p95: 100, heapPercent: 85 }, limits), 1050);
+  assert.equal(budget.nextTarget(1050, { p95: 50, heapPercent: 40 }, limits), 1218);
+  assert.equal(budget.nextTarget(1450, { p95: 10, heapPercent: 10 }, limits), 1500);
   assert.equal(budget.nextTarget(1500, { p95: 300, heapPercent: 60 }, limits), 1500);
-  assert.equal(budget.nextTarget(4900, { p95: 10, heapPercent: 10 }, limits), 5000);
   assert.equal(budget.nextTarget(60, { p95: 5000, heapPercent: 99 }, limits), 50);
+  assert.equal(budget.nextTarget(null, { p95: 10, heapPercent: 20 }, { ...limits, maxOnline: 400 }), 400);
+  assert.equal(budget.nextTarget(100, { p95: 10, heapPercent: 20 }, { ...limits, start: 0 }), 0);
 });
 
 test("live budget: the busiest systems first until covered, and live systems stay put", () => {

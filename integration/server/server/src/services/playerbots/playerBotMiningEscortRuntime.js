@@ -38,8 +38,14 @@ function getMiningEscortGroupKey(systemID, beltID) {
     : "";
 }
 
+function readCharacter(characterID) {
+  const cs = require("../character/characterState");
+  const fn = cs.peekCharacterRecord || cs.readSharedCharacterRecord || cs.getCharacterRecord;
+  return (typeof fn === "function" ? fn(characterID) : null) || {};
+}
+
 function escortShipWasDestroyed(bot, operation) {
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacter(bot.characterID);
   return Number(character.shipTypeID) === 670 ||
     operation && (operation.escortShipLost === true || operation.miningEscortDestroyed === true);
 }
@@ -151,7 +157,7 @@ function findPendingMiningEscortRequest(bot, options = {}) {
     if (alreadyCovered) continue;
     const route = require("./playerBotSpaceRuntime").previewSystemRoute(bot, systemID);
     if (!route || route.success !== true) continue;
-    const miner = require("../character/characterState").getCharacterRecord(miningOperation.characterID) || {};
+    const miner = readCharacter(miningOperation.characterID);
     const minerCorpID = Number(miner.corporationID || miningOperation.corporationID) || 0;
     requests.push({
       characterID: Number(miningOperation.characterID),
@@ -224,7 +230,7 @@ function ensureMiningEscort(miner, miningOperation) {
   }
 
   const minerCorporationID = Number(miner.corporationID) ||
-    Number((require("../character/characterState").getCharacterRecord(miner.characterID) || {}).corporationID) || 0;
+    Number(readCharacter(miner.characterID).corporationID) || 0;
   const candidates = [];
   for (const bot of bots) {
     if (!bot || Number(bot.characterID) === Number(miner.characterID) || bot.specialty !== "security" ||
@@ -233,12 +239,12 @@ function ensureMiningEscort(miner, miningOperation) {
     if (require("./playerBotLocalDefenseAdapter").hasLease(bot.characterID) ||
         require("./playerBotInterruptRuntime").hasPending(bot.characterID) ||
         require("./playerBotInterruptRuntime").isBusy(bot.characterID)) continue;
+    const character = readCharacter(bot.characterID);
     const localSettings = require("./playerBotLocalDefenseConfig").get();
     if (localSettings.enabled && localDefenseCovers(localSettings, systemID) &&
-        (!localSettings.responderIDs.includes(Number(bot.characterID)) ||
+        ((localSettings.responderIDs.length > 0 && !localSettings.responderIDs.includes(Number(bot.characterID))) ||
          !require("./playerBotLocalDefenseAdapter").related(bot.characterID, miner.characterID) ||
-         Number((require("../character/characterState").getCharacterRecord(bot.characterID) || {}).solarSystemID) !== systemID)) continue;
-    const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+         Number(character.solarSystemID) !== systemID)) continue;
     if (Number(character.shipTypeID) === 670) continue;
     const profile = operationRuntime.getRoleShipFitProfile(bot, "security");
     const fitTier = Number(profile && profile.maxSiteDifficulty) || 0;
