@@ -9,7 +9,11 @@
 // never touched by this path.
 
 const { createTableRepository } = require("../../gameStore/tableRepository");
-const { getCharacterRecord } = require("../character/characterState");
+const characterState = require("../character/characterState");
+function readCharacterRecord(characterID) {
+  const reader = characterState.peekCharacterRecord || characterState.readSharedCharacterRecord || characterState.getCharacterRecord;
+  return typeof reader === "function" ? reader(characterID) : null;
+}
 const {
   getCharacterMarketTransactions,
   getCharacterWalletJournal,
@@ -308,6 +312,7 @@ async function saveCycleDurable(cycle, options = {}) {
   return record;
 }
 
+// Returns the uncloned cycle record for read-only callers (including stage, status, cycleID, jobID, and pending).
 function peekCycle(characterID) {
   return readCycleRecord(characterID);
 }
@@ -317,16 +322,10 @@ function getCycle(characterID) {
   return cycle ? JSON.parse(JSON.stringify(cycle)) : null;
 }
 
-// Stage and status only, without copying the record (for timing logs).
-function peekCycle(characterID) {
-  const cycle = readCycleRecord(characterID);
-  return cycle ? { stage: cycle.stage, status: cycle.status } : null;
-}
-
 function findExpiredCorporateOutput(bot) {
   const characterID = normalizePositiveInteger(bot && bot.characterID);
   const corporationID = normalizePositiveInteger(
-    getCharacterRecord(characterID)?.corporationID || bot && bot.corporationID,
+    readCharacterRecord(characterID)?.corporationID || bot && bot.corporationID,
   );
   if (!characterID || !corporationID) return null;
   const economy = require("./playerBotEconomyRuntime");
@@ -778,7 +777,7 @@ function startCycle(botQuery, blueprintTypeID, runs, maxSpend, options = {}) {
   const structure = !station ? worldData.getStructureByID(stationID) : null;
   const facility = station || structure;
   if (!facility) return { success: false, message: `Industry facility ${stationID} does not exist.` };
-  const character = getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID) || {};
   const session = getSpace().getActorSession(bot);
   const facilityPayload = getFacilityPayloadByID(stationID, session);
   if (!facilityPayload || !facilityPayload.activities ||
@@ -1041,7 +1040,7 @@ function ensureRouteTask(cycle, bot, routeOptions = {}) {
 }
 
 async function stepTravel(cycle, bot) {
-  const character = getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID) || {};
   const dockedStationID = normalizePositiveInteger(character.stationID || character.structureID);
   if (dockedStationID === cycle.stationID) {
     cycle.stage = cycle.autoPlan && !cycle.blueprintTypeID ? "plan" : "acquire-blueprint";
@@ -1256,7 +1255,7 @@ function beginSupplyPurchase(characterID, cycleID, stationID, typeID, requestedU
   try {
     const cycle = getCycle(id);
     const buyer = resolveBotByID(id);
-    const character = getCharacterRecord(id) || {};
+    const character = readCharacterRecord(id) || {};
     if (!cycle || !buyer || cycle.cycleID !== cycleID || cycle.stage !== "acquire-materials" ||
         !ACTIVE_STATUSES.has(cycle.status) || cycle.pending || Number(cycle.stationID) !== Number(stationID) ||
         Number(character.stationID) !== Number(stationID)) return { success: false, reason: "buyer-not-ready" };

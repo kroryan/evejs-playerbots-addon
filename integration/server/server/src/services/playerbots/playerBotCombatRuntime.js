@@ -84,8 +84,17 @@ function normalizeID(value) {
   return Number.isSafeInteger(numeric) && numeric > 0 ? numeric : 0;
 }
 
+function readCharacterRecord(characterID, characterState = require("../character/characterState")) {
+  const reader = characterState && (
+    characterState.peekCharacterRecord ||
+    characterState.readSharedCharacterRecord ||
+    characterState.getCharacterRecord
+  );
+  return (typeof reader === "function" ? reader(characterID) : null) || {};
+}
+
 function getCurrentSystemID(bot) {
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID);
   return normalizeID(character.solarSystemID);
 }
 
@@ -247,7 +256,7 @@ function retargetCombatInaccessibleStructure(operation, bot, kit) {
 }
 
 function getTerritoryPriority(bot, systemID) {
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID);
   const corporationID = normalizeID(character.corporationID || bot.corporationID);
   const corporation = require("../corporation/corporationState").getCorporationRecord(corporationID) || {};
   const allianceID = normalizeID(corporation.allianceID || character.allianceID);
@@ -418,7 +427,7 @@ function findNearestPirateBase(bot, maxHops = 64) {
   if (!listed.candidates.length) return noRegion;
   let ranked = listed.candidates;
   if (rotationEnabled && listed.candidates.length > 1) {
-    const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+    const character = readCharacterRecord(bot.characterID);
     const choice = require("./playerBotPatrolRotation").choosePatrolSystem({
       candidates: listed.candidates,
       characterID: bot.characterID,
@@ -462,7 +471,7 @@ function findNearestWarBase(bot, maxHops = 20) {
     const characterID = normalizeID(session && (session.characterID || session.charID || session.charid));
     if (!characterID || characterID === Number(bot.characterID) || managedIDs.has(characterID) ||
         !wars.areCharactersLegalWarOpponents(bot.characterID, characterID)) continue;
-    const systemID = normalizeID((characterState.getCharacterRecord(characterID) || {}).solarSystemID);
+    const systemID = normalizeID(readCharacterRecord(characterID, characterState).solarSystemID);
     if (!systemID || !(worldData.getAsteroidBeltsForSystem(systemID) || []).length) continue;
     const stationID = worldData.getStationsForSystem(systemID)
       .map((station) => normalizeID(station.stationID || station.itemID))
@@ -478,7 +487,7 @@ function findNearestWarBase(bot, maxHops = 20) {
   // first; with none online, patrol the nearest contested system.
   let contested = new Set();
   try {
-    const corporationID = normalizeID((characterState.getCharacterRecord(bot.characterID) || {}).corporationID);
+    const corporationID = normalizeID(readCharacterRecord(bot.characterID, characterState).corporationID);
     contested = new Set(require("./playerBotTerritoryClaimsRuntime").getContestedSystemsForCorporation(corporationID));
   } catch (_) { contested = new Set(); }
   candidates.sort((left, right) => Number(contested.has(right.systemID)) - Number(contested.has(left.systemID)) ||
@@ -579,7 +588,7 @@ function findNearestCombatAnomalyBase(bot, fitProfile, maxHops = 20, options = {
   // A pilot with a home searches around its headquarters, not where it is.
   const startSystemID = normalizeID(options.originSystemID) || getCurrentSystemID(bot);
   if (!startSystemID) return { success: false, message: "Could not determine the bot's current system." };
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID);
   const corporationID = normalizeID(character.corporationID || bot.corporationID);
   const corporation = require("../corporation/corporationState").getCorporationRecord(corporationID) || {};
   const allianceID = normalizeID(corporation.allianceID || character.allianceID);
@@ -761,7 +770,7 @@ function launchDrones(bot, session, scene, shipID, selectedTypeID = 0) {
 function getCombatContext(bot, scene, entity, operation = null) {
   const { hasBotProfile } = require("./playerBotRuntime");
   const characters = require("../character/characterState");
-  const character = (characters.readSharedCharacterRecord || characters.getCharacterRecord)(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID, characters);
   const corporationID = normalizeID(character.corporationID || bot.corporationID);
   const corporation = require("../corporation/corporationState").getCorporationRecord(corporationID) || {};
   const crimewatch = require("../security/crimewatchState");
@@ -1327,7 +1336,7 @@ async function finishSimulatedPatrol(operation, bot, kit) {
   const kills = forfeit ? 0 : Math.floor(Number(sim && sim.kills || 0) * fraction);
   const isk = forfeit ? 0 : Math.floor(Number(sim && sim.isk || 0) * fraction);
   const loot = sim && !forfeit ? fidelity.portion(sim.loot, fraction) : {};
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID);
   const shipID = Number(character.shipID) || 0;
   if ((!kills && !isk && !Object.keys(loot).length) || !shipID || shipID !== Number(sim.shipID)) {
     operation.stage = "undock";
@@ -1374,7 +1383,7 @@ function salvagePatrolWrecks(operation, bot, kit) {
       haul[typeID] = (haul[typeID] || 0) + 1 + (Math.random() < 0.3 ? 1 : 0);
     }
     const grants = Object.entries(haul).map(([typeID, quantity]) => ({ itemType: Number(typeID), quantity }));
-    const shipID = Number((require("../character/characterState").getCharacterRecord(bot.characterID) || {}).shipID) || 0;
+    const shipID = Number(readCharacterRecord(bot.characterID).shipID) || 0;
     if (!grants.length || !shipID) return;
     const result = require("../inventory/itemStore").grantItemsToCharacterLocation(bot.characterID, shipID, kit.inventory.FLAG_CARGO, grants);
     if (result && result.success !== false) kit.record(operation, `Salvaged the patrol's wrecks: ${JSON.stringify(haul)}.`);
@@ -1589,7 +1598,7 @@ async function advanceCombat(operation, bot, rawKit) {
 async function advanceCombatInner(operation, bot, kit) {
   const space = kit.space;
   const inventory = kit.inventory;
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID);
   const capsule = Number(character.shipTypeID) === 670;
   const capsuleSafeStages = new Set(["return", "to-market", "market-sell", "corp-share"]);
 
@@ -1670,7 +1679,7 @@ async function advanceCombatInner(operation, bot, kit) {
       return kit.block(operation, "blocked", `The ${operation.mode} ship needs its complete online combat fit and drone flight before undocking.`);
     }
     if (operation.siteInstanceID && !space.getSpaceState(bot).inSpace) {
-      const simulatedClear = startSimulatedPatrol(operation, bot, kit, require("../character/characterState").getCharacterRecord(bot.characterID) || {});
+      const simulatedClear = startSimulatedPatrol(operation, bot, kit, readCharacterRecord(bot.characterID));
       if (simulatedClear) return simulatedClear;
     }
     if (operation.siteInstanceID) {
@@ -2493,7 +2502,7 @@ async function advanceCombatInner(operation, bot, kit) {
   if (operation.stage === "return") {
     const session = space.getActorSession(bot);
     const isCapsule = Number(session.shipTypeID || character.shipTypeID) === 670;
-    const characterState = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+    const characterState = readCharacterRecord(bot.characterID);
     const docked = Number(session.stationID || session.structureID || characterState.stationID || characterState.structureID) > 0;
     const attached = docked ? null : space.getActorSpace(bot);
     const drones = attached ? getControlledDrones(attached.scene, attached.entity.itemID) : [];

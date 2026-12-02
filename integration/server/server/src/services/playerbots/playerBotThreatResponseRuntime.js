@@ -72,7 +72,12 @@ async function handleIncomingThreat(payload, dependencies = {}) {
   const attacker = resolveAttacker(payload.scene, payload.attackerEntity);
   const attackerEntityID = positiveID(attacker && attacker.itemID);
   if (!attackerEntityID) return { handled: false, reason: "attacker-entity-unavailable" };
-  let operation = operationRuntime.getOperation(bot.characterID);
+  const readOperation = (id) => (
+    typeof operationRuntime.peekOperation === "function"
+      ? operationRuntime.peekOperation(id)
+      : operationRuntime.getOperation(id)
+  );
+  let operation = readOperation(bot.characterID);
   // A miner, shot by a rat or a pilot, fights with its combat drones and
   // calls for help; it leaves only when its tank runs low or it has nothing
   // to fight with (playerBotMinerDefenseRuntime).
@@ -86,7 +91,7 @@ async function handleIncomingThreat(payload, dependencies = {}) {
     if (escortID) {
       try {
         const escortBot = playerBots.getBotByCharacterID(escortID);
-        const escortOperation = operationRuntime.getOperation(escortID);
+        const escortOperation = readOperation(escortID);
         if (escortBot && escortOperation && escortOperation.kind === "combat" && ["active", "holding"].includes(escortOperation.status)) {
           const decision = combatRuntime.assessDefensiveResponse(escortBot, attacker, payload.scene, escortOperation);
           if (decision.action === "engage") operationRuntime.setDefensiveCombatTarget(escortID, attackerEntityID, `protecting miner ${bot.characterName}`);
@@ -169,7 +174,7 @@ async function handleIncomingThreat(payload, dependencies = {}) {
     } else if (operation && operation.kind === "mine" && Number(operation.escortCharacterID) > 0) {
       const escortID = Number(operation.escortCharacterID);
       const escortBot = playerBots.getBotByCharacterID(escortID);
-      const escortOperation = operationRuntime.getOperation(escortID);
+      const escortOperation = readOperation(escortID);
       if (escortBot && escortOperation && escortOperation.kind === "combat" &&
           ["active", "holding"].includes(escortOperation.status)) {
         const decision = combatRuntime.assessDefensiveResponse(escortBot, attacker, payload.scene, escortOperation);
@@ -197,7 +202,7 @@ async function handleIncomingThreat(payload, dependencies = {}) {
   if (operation && operation.kind === "mine") {
     const escortID = positiveID(operation.escortCharacterID);
     const escortBot = escortID && playerBots.getBotByCharacterID(escortID);
-    const escortOperation = escortID && operationRuntime.getOperation(escortID);
+    const escortOperation = escortID && readOperation(escortID);
     let escortDecision = null;
     if (escortBot && escortOperation && escortOperation.kind === "combat" &&
         ["active", "holding"].includes(escortOperation.status) &&

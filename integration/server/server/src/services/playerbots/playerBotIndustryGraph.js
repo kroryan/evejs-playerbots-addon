@@ -98,7 +98,11 @@ function buildGraph(definitions, resolveType) {
   for (const definition of definitions || []) {
     const blueprintTypeID = positive(definition && definition.blueprintTypeID);
     if (!blueprintTypeID || definition.published === false) continue;
-    blueprints.set(blueprintTypeID, definition);
+    // Keep only the fields callers read so the graph does not retain raw SDE definitions.
+    blueprints.set(blueprintTypeID, {
+      blueprintTypeID,
+      maxProductionLimit: Number(definition.maxProductionLimit) || 0,
+    });
     for (const name of ["manufacturing", "reaction"]) {
       const activity = activityOf(definition, name);
       const product = activity && normalizeList(activity.products)[0];
@@ -153,10 +157,13 @@ function blueprintSource(graph, blueprintTypeID) {
 
 // Expand a target into jobs (deepest first) and raw leaves.
 //   stock: { [typeID]: units } held already (consumed as it is used)
+//   consumeStock: true to mutate options.stock in place across multiple targets
 //   blueprintME: (blueprintTypeID) => ME of the copy/original that will be used
 //   buildable: (producer) => false to buy that item instead of building it
 function expand(graph, productTypeID, units, options = {}) {
-  const stock = { ...(options.stock || {}) };
+  const stock = options.consumeStock === true && options.stock && typeof options.stock === "object"
+    ? options.stock
+    : { ...(options.stock || {}) };
   const blueprintME = options.blueprintME || (() => 0);
   const buildable = options.buildable || (() => true);
   const jobs = [];

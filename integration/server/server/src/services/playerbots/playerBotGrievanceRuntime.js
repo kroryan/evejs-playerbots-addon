@@ -54,9 +54,49 @@ const deps = {
 };
 
 let state = null; // { pairs: { "victim:aggressor": record }, lastWarAttemptAtMs }
+let lastLoadPrunedCount = 0;
 const lastIncidentByKey = new Map();
 
-function load() {
+function pruneExpiredPairs(data, now = Date.now()) {
+  if (!data || !data.pairs || typeof data.pairs !== "object") return 0;
+  let removed = 0;
+  for (const [key, record] of Object.entries(data.pairs)) {
+    if (!record || typeof record !== "object") {
+      delete data.pairs[key];
+      removed += 1;
+      continue;
+    }
+    const recent = recentIncidents(record, now);
+    if (Array.isArray(record.incidents) && recent.length !== record.incidents.length) {
+      record.incidents = recent;
+    }
+    const hostileUntilMs = Number(record.hostileUntilMs) || 0;
+    const manual = String(record.manual || "");
+    if (
+      hostileUntilMs <= now &&
+      recent.length === 0 &&
+      !manual &&
+      !unfinishedWarBetween(record.victimCorporationID, record.aggressorCorporationID)
+    ) {
+      delete data.pairs[key];
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+function pruneExpiredGrievances(now = Date.now()) {
+  const alreadyLoaded = Boolean(state);
+  const data = load(now);
+  if (!alreadyLoaded) {
+    return lastLoadPrunedCount;
+  }
+  const removed = pruneExpiredPairs(data, now);
+  if (removed > 0) save();
+  return removed;
+}
+
+function load(now = Date.now()) {
   if (state) return state;
   try {
     const data = deps.store().read();
@@ -64,6 +104,8 @@ function load() {
   } catch {
     state = { pairs: {}, lastWarAttemptAtMs: 0 };
   }
+  lastLoadPrunedCount = pruneExpiredPairs(state, now);
+  if (lastLoadPrunedCount > 0) save();
   return state;
 }
 
@@ -75,8 +117,14 @@ function warn(message) {
   try { deps.logger().warn(`[PlayerBots] Grievances: ${message}`); } catch { /* logging only */ }
 }
 
+function readCharacterRecord(characterID) {
+  const chars = deps.characters();
+  const reader = chars && (chars.peekCharacterRecord || chars.readSharedCharacterRecord || chars.getCharacterRecord);
+  return (typeof reader === "function" ? reader(characterID) : null) || {};
+}
+
 function corporationOf(characterID) {
-  const record = deps.characters().getCharacterRecord(positive(characterID)) || {};
+  const record = readCharacterRecord(positive(characterID));
   return { corporationID: positive(record.corporationID), allianceID: positive(record.allianceID) };
 }
 
@@ -122,7 +170,8 @@ function recordAggression({ victimCharacterID, attackerCharacterID, systemID = 0
   if (now - (lastIncidentByKey.get(gapKey) || 0) < INCIDENT_GAP_MS) return null;
   lastIncidentByKey.set(gapKey, now);
   if (lastIncidentByKey.size > 10_000) lastIncidentByKey.clear();
-  const data = load();
+  const data = load(now);
+  pruneExpiredPairs(data, now);
   const key = pairKey(victim.corporationID, attacker.corporationID);
   const record = data.pairs[key] || {
     victimCorporationID: victim.corporationID,
@@ -190,8 +239,9 @@ function unfinishedWarBetween(left, right) {
 // The corporation that has been attacked enough declares war on its
 // aggressor, at most one attempt every half hour across the server.
 async function declareGrievanceWars(bots = [], options = {}) {
-  const data = load();
   const now = Number(options.now) || Date.now();
+  const data = load(now);
+  if (pruneExpiredPairs(data, now) > 0) save();
   if (now - (Number(data.lastWarAttemptAtMs) || 0) < WAR_ATTEMPT_MS) return { declared: false, reason: "waiting" };
   const botCorporationIDs = new Set((Array.isArray(bots) ? bots : []).map((bot) => positive(bot.corporationID)).filter(Boolean));
   try { chooseRivals(bots, now); } catch { /* rivals are optional */ }
@@ -276,22 +326,23 @@ function getOverview() {
     };
   }).sort((left, right) => (Date.parse(right.lastAt) || 0) - (Date.parse(left.lastAt) || 0));
   const security = [];
-  try {
-    for (const bot of deps.playerBots().listBots()) {
-      const record = deps.characters().getCharacterRecord(positive(bot.characterID)) || {};
-      const value = Number(record.securityStatus ?? record.securityRating ?? 0);
-      if (value < -0.5 || value > 0.5) security.push({ characterID: positive(bot.characterID), name: String(bot.characterName || ""), securityStatus: Math.round(value * 100) / 100 });
-    }
-  } catch { /* no roster yet */ }
-  security.sort((left, right) => left.securityStatus - right.securityStatus);
   // Every open war a bot corporation is part of, declarer first.
   const botCorporations = new Map();
   try {
-    for (const bot of deps.playerBots().listBots()) {
-      const id = positive((deps.characters().getCharacterRecord(positive(bot.characterID)) || {}).corporationID || bot.corporationID);
-      if (id && !botCorporations.has(id)) botCorporations.set(id, { corporationID: id, ...corporationName(id) });
+    const pb = deps.playerBots();
+    const roster = typeof pb.getPlanningRoster === "function" ? pb.getPlanningRoster() : pb.listBots();
+    for (const bot of roster) {
+      const charID = positive(bot.characterID);
+      const record = readCharacterRecord(charID);
+      const value = Number(record.securityStatus ?? record.securityRating ?? 0);
+      if (value < -0.5 || value > 0.5) {
+        security.push({ characterID: charID, name: String(bot.characterName || ""), securityStatus: Math.round(value * 100) / 100 });
+      }
+      const corpID = positive(record.corporationID || bot.corporationID);
+      if (corpID && !botCorporations.has(corpID)) botCorporations.set(corpID, { corporationID: corpID, ...corporationName(corpID) });
     }
   } catch { /* no roster yet */ }
+  security.sort((left, right) => left.securityStatus - right.securityStatus);
   const wars = [];
   try {
     const nowFiletime = BigInt(now) * 10_000n + 116_444_736_000_000_000n;
@@ -425,10 +476,13 @@ module.exports = {
   hasActiveHostiles,
   isHostileCharacter,
   isHostileCorporation,
+  pruneExpiredGrievances,
   recordAggression,
   runCommand,
   _testing: {
     deps,
-    reset() { state = null; lastIncidentByKey.clear(); },
+    pruneExpiredPairs,
+    pruneExpiredGrievances,
+    reset() { state = null; lastLoadPrunedCount = 0; lastIncidentByKey.clear(); },
   },
 };

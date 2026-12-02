@@ -1,16 +1,21 @@
 "use strict";
 
-const { getCharacterRecord } = require("../character/characterState");
+const characterState = require("../character/characterState");
 const { getCharacterWallet } = require("../account/walletState");
 const itemStore = require("../inventory/itemStore");
 const planetRuntime = require("../planet/planetRuntimeStore");
 const playerBotTasks = require("./playerBotTaskRuntime");
 const playerBotSpace = require("./playerBotSpaceRuntime");
 
+function readCharacterRecord(characterID) {
+  const reader = characterState.peekCharacterRecord || characterState.readSharedCharacterRecord || characterState.getCharacterRecord;
+  return (typeof reader === "function" ? reader(characterID) : null) || {};
+}
+
 function getBotOperationalStatus(bot) {
   if (!bot || !Number(bot.characterID)) return null;
   const characterID = Number(bot.characterID);
-  const character = getCharacterRecord(characterID) || {};
+  const character = readCharacterRecord(characterID);
   const wallet = getCharacterWallet(characterID) || { balance: 0, plexBalance: 0 };
   const assets = itemStore.listCharacterItems(characterID);
   const ships = assets.filter((item) => Number(item && item.categoryID) === 6);

@@ -6,10 +6,18 @@ function getMaxAutonomousBotsPerSystem() {
   return require("./playerBotConfigurationRuntime").getSettings().maxPerSystem;
 }
 
+let characterStateRef = null;
+
+function readCharacterRecord(characterID) {
+  const cs = characterStateRef || (characterStateRef = require("../character/characterState"));
+  const reader = cs && (cs.peekCharacterRecord || cs.readSharedCharacterRecord || cs.getCharacterRecord);
+  return (typeof reader === "function" ? reader(characterID) : null) || {};
+}
+
 function getBotSystemID(bot) {
   const characterID = Number(bot && bot.characterID);
   if (!Number.isSafeInteger(characterID) || characterID <= 0) return 0;
-  const character = require("../character/characterState").readSharedCharacterRecord(characterID) || {};
+  const character = readCharacterRecord(characterID);
   const systemID = Math.trunc(Number(character.solarSystemID || character.solarsystemid));
   return Number.isSafeInteger(systemID) && systemID > 0 ? systemID : 0;
 }

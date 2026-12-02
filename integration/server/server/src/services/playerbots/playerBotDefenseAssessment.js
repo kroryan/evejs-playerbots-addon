@@ -2,6 +2,46 @@
 
 // Shared adapter for current defensive combat and rescue. Persistent decision
 // memory is separate from operation snapshots, like the interruption mailbox.
+function flushRowsSyncOrTable(targetRepo, table, rowKeys) {
+  if (Array.isArray(rowKeys) && rowKeys.length > 0) {
+    if (targetRepo && typeof targetRepo.flushRowsSync === "function") {
+      try {
+        return targetRepo.flushRowsSync(table, rowKeys);
+      } catch (err) {
+        if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+          return { success: true, flushed: false, deferredToGroupSave: true };
+        }
+        throw err;
+      }
+    }
+    if (targetRepo && targetRepo.domain === "service:playerbots") {
+      try {
+        const gs = require("../../gameStore");
+        if (
+          gs &&
+          typeof gs.flushRowsSync === "function" &&
+          typeof gs.read === "function" &&
+          targetRepo.read(table, "/").data === gs.read(table, "/").data
+        ) {
+          return gs.flushRowsSync(table, rowKeys);
+        }
+      } catch (err) {
+        if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+          return { success: true, flushed: false, deferredToGroupSave: true };
+        }
+      }
+    }
+  }
+  try {
+    return targetRepo.flushTableSync(table);
+  } catch (err) {
+    if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+      return { success: true, flushed: false, deferredToGroupSave: true };
+    }
+    throw err;
+  }
+}
+
 const policy = require("./playerBotDefensePolicy");
 const config = require("./playerBotLocalDefenseConfig");
 function enabled(systemID) {
@@ -145,7 +185,7 @@ function assess(bot, target, scene, operation, legal, options = {}) {
       stored.action !== next.action ||
       stored.reason !== next.reason ||
       Boolean(stored.memory?.withdrawing) !== Boolean(next.memory?.withdrawing);
-    if (decisionChanged && !repo.flushTableSync("playerBots")?.success)
+    if (decisionChanged && !flushRowsSyncOrTable(repo, "playerBots", [`_localDefenseDecision_${bot.characterID}`])?.success)
       throw new Error("DEFENSE_DECISION_PERSIST_FAILED");
   }
   return decision;

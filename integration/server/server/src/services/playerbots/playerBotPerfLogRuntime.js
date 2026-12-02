@@ -101,7 +101,9 @@ function extras() {
     // play hours (the daily curve).
     let shownOnline = 0;
     try {
-      for (const bot of require("./playerBotRuntime").listBots()) if (space.isShownOnline(bot.characterID)) shownOnline += 1;
+      const playerBots = require("./playerBotRuntime");
+      const list = typeof playerBots.getPlanningRoster === "function" ? playerBots.getPlanningRoster() : playerBots.listBots();
+      for (const bot of list) if (space.isShownOnline(bot.characterID)) shownOnline += 1;
     } catch (_) { shownOnline = -1; }
     return { bots, humans, shownOnline };
   });
@@ -165,14 +167,19 @@ function fileFor(date = new Date()) {
 }
 
 function prune() {
-  try {
-    const cutoff = Date.now() - KEEP_DAYS * 86_400_000;
-    for (const name of fs.readdirSync(dir())) {
+  const targetDir = dir();
+  if (!targetDir) return;
+  const cutoff = Date.now() - KEEP_DAYS * 86_400_000;
+  fs.promises.readdir(targetDir).then(async (names) => {
+    for (const name of names) {
       if (!/^(perf-.*\.jsonl|profile-.*\.(json|cpuprofile)|heap-.*\.(json|heapprofile))$/.test(name)) continue;
-      const full = path.join(dir(), name);
-      if (fs.statSync(full).mtimeMs < cutoff) fs.unlinkSync(full);
+      const full = path.join(targetDir, name);
+      try {
+        const st = await fs.promises.stat(full);
+        if (st.mtimeMs < cutoff) await fs.promises.unlink(full);
+      } catch (_) { /* next time */ }
     }
-  } catch (_) { /* next time */ }
+  }).catch(() => {});
 }
 
 async function writeLine() {
@@ -205,26 +212,34 @@ async function writeLine() {
 // Saves a profile (its summary, and the raw V8 profile for deeper reading).
 function saveProfile(summary, rawProfile) {
   if (!enabled()) return null;
-  try {
-    fs.mkdirSync(dir(), { recursive: true });
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    fs.writeFileSync(path.join(dir(), `profile-${stamp}.json`), JSON.stringify(summary));
-    if (rawProfile) fs.writeFileSync(path.join(dir(), `profile-${stamp}.cpuprofile`), JSON.stringify(rawProfile));
-    return stamp;
-  } catch (_) { return null; }
+  const targetDir = dir();
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const summaryJson = JSON.stringify(summary);
+  const rawJson = rawProfile ? JSON.stringify(rawProfile) : null;
+  fs.promises.mkdir(targetDir, { recursive: true })
+    .then(() => Promise.all([
+      fs.promises.writeFile(path.join(targetDir, `profile-${stamp}.json`), summaryJson),
+      rawJson ? fs.promises.writeFile(path.join(targetDir, `profile-${stamp}.cpuprofile`), rawJson) : null,
+    ]))
+    .catch(() => {});
+  return stamp;
 }
 
 // Saves a heap report (its summary, and the raw sampling profile, which
 // Chrome DevTools opens as a .heapprofile).
 function saveHeap(summary, rawProfile) {
   if (!enabled()) return null;
-  try {
-    fs.mkdirSync(dir(), { recursive: true });
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    fs.writeFileSync(path.join(dir(), `heap-${stamp}.json`), JSON.stringify(summary));
-    if (rawProfile) fs.writeFileSync(path.join(dir(), `heap-${stamp}.heapprofile`), JSON.stringify(rawProfile));
-    return stamp;
-  } catch (_) { return null; }
+  const targetDir = dir();
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const summaryJson = JSON.stringify(summary);
+  const rawJson = rawProfile ? JSON.stringify(rawProfile) : null;
+  fs.promises.mkdir(targetDir, { recursive: true })
+    .then(() => Promise.all([
+      fs.promises.writeFile(path.join(targetDir, `heap-${stamp}.json`), summaryJson),
+      rawJson ? fs.promises.writeFile(path.join(targetDir, `heap-${stamp}.heapprofile`), rawJson) : null,
+    ]))
+    .catch(() => {});
+  return stamp;
 }
 
 function start() {

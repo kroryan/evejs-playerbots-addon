@@ -46,14 +46,78 @@ function readState() {
   return { version: 1, corporations: {}, ...clone(data) };
 }
 
+function flushRowsSyncOrTable(targetRepo, table, rowKeys) {
+  if (Array.isArray(rowKeys) && rowKeys.length > 0) {
+    if (targetRepo && typeof targetRepo.flushRowsSync === "function") {
+      try {
+        return targetRepo.flushRowsSync(table, rowKeys);
+      } catch (err) {
+        if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+          return { success: true, flushed: false, deferredToGroupSave: true };
+        }
+        throw err;
+      }
+    }
+    if (targetRepo && targetRepo.domain === "service:playerbots") {
+      try {
+        const gs = require("../../gameStore");
+        if (
+          gs &&
+          typeof gs.flushRowsSync === "function" &&
+          typeof gs.read === "function" &&
+          targetRepo.read(table, "/").data === gs.read(table, "/").data
+        ) {
+          return gs.flushRowsSync(table, rowKeys);
+        }
+      } catch (err) {
+        if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+          return { success: true, flushed: false, deferredToGroupSave: true };
+        }
+      }
+    }
+  }
+  try {
+    return targetRepo.flushTableSync(table);
+  } catch (err) {
+    if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+      return { success: true, flushed: false, deferredToGroupSave: true };
+    }
+    throw err;
+  }
+}
+
+let warFlushBatchDepth = 0;
+let warFlushDirty = false;
+
+function flushWarMobilizationNow() {
+  warFlushDirty = false;
+  const flush = flushRowsSyncOrTable(repo, TABLE, ["_warMobilization"]);
+  if (!flush || flush.success !== true) {
+    throw new Error((flush && flush.errorMsg) || "PLAYERBOT_WAR_MOBILIZATION_FLUSH_FAILED");
+  }
+}
+
+async function withCoalescedWarFlush(work) {
+  warFlushBatchDepth += 1;
+  try {
+    return await work();
+  } finally {
+    warFlushBatchDepth = Math.max(0, warFlushBatchDepth - 1);
+    if (warFlushBatchDepth === 0 && warFlushDirty) {
+      flushWarMobilizationNow();
+    }
+  }
+}
+
 function saveState(state) {
   state.updatedAt = new Date().toISOString();
   const result = repo.write(TABLE, STATE_PATH, state);
   if (!result.success) throw new Error(result.errorMsg || "PLAYERBOT_WAR_MOBILIZATION_WRITE_FAILED");
-  const flush = repo.flushTableSync(TABLE);
-  if (!flush || flush.success !== true) {
-    throw new Error(flush && flush.errorMsg || "PLAYERBOT_WAR_MOBILIZATION_FLUSH_FAILED");
+  if (warFlushBatchDepth > 0) {
+    warFlushDirty = true;
+    return state;
   }
+  flushWarMobilizationNow();
   return state;
 }
 
@@ -233,6 +297,9 @@ async function creditFirstWarGrant(corporationID, war, grant) {
 }
 
 async function processFirstWarGrants() {
+  return withCoalescedWarFlush(() => processFirstWarGrantsInner());
+}
+async function processFirstWarGrantsInner() {
   const state = readState();
   const pending = Object.values(state.corporations)
     .map((entry) => entry && entry.firstWarGrant)
@@ -471,6 +538,9 @@ function canMobilizeOwnCorpMember(corporationID, bot, bots, excludedCharacterIDs
 }
 
 async function assignOwnCorpWarCombatPilots(corporationID, war, bots, target, excludedCharacterIDs = new Set()) {
+  return withCoalescedWarFlush(() => assignOwnCorpWarCombatPilotsInner(corporationID, war, bots, target, excludedCharacterIDs));
+}
+async function assignOwnCorpWarCombatPilotsInner(corporationID, war, bots, target, excludedCharacterIDs = new Set()) {
   const id = positiveID(corporationID);
   const warID = positiveID(war && war.warID);
   const opponentCorporationID = Number(war && Number(war.declaredByID) === id
@@ -723,6 +793,10 @@ async function recruitOneCombatPilot(corporationID, bot) {
 
 async function ensureCorpCombatPilots(corporationID, bots = botRoster(), target = TARGET_COMBAT_PILOTS_PER_WAR_CORP,
   excludedCharacterIDs = new Set(), requestedWarID = 0) {
+  return withCoalescedWarFlush(() => ensureCorpCombatPilotsInner(corporationID, bots, target, excludedCharacterIDs, requestedWarID));
+}
+async function ensureCorpCombatPilotsInner(corporationID, bots = botRoster(), target = TARGET_COMBAT_PILOTS_PER_WAR_CORP,
+  excludedCharacterIDs = new Set(), requestedWarID = 0) {
   const id = positiveID(corporationID);
   const corporation = require("../corporation/corporationState").getCorporationRecord(id) || {};
   const limit = Math.max(0, Number(corporation.memberLimit) || 20);
@@ -971,6 +1045,9 @@ function inspectLegacyStipendTransfer(corporationID, characterID, stipend) {
 }
 
 async function reconcileLegacyStipendPayments(corporationID, warID, bots = botRoster()) {
+  return withCoalescedWarFlush(() => reconcileLegacyStipendPaymentsInner(corporationID, warID, bots));
+}
+async function reconcileLegacyStipendPaymentsInner(corporationID, warID, bots = botRoster()) {
   let state = readState();
   let entry = getCorporationEntry(state, corporationID);
   if (!entry || !entry.combatStipends) return 0;
@@ -1057,6 +1134,9 @@ async function reconcileLegacyStipendPayments(corporationID, warID, bots = botRo
 }
 
 async function fundCombatPilots(corporationID, war, grant, bots = botRoster(), excludedCharacterIDs = new Set()) {
+  return withCoalescedWarFlush(() => fundCombatPilotsInner(corporationID, war, grant, bots, excludedCharacterIDs));
+}
+async function fundCombatPilotsInner(corporationID, war, grant, bots = botRoster(), excludedCharacterIDs = new Set()) {
   const id = positiveID(corporationID);
   const warID = positiveID(war && war.warID);
   const wallet = require("../corporation/corpWalletState");
@@ -1183,6 +1263,9 @@ async function fundCombatPilots(corporationID, war, grant, bots = botRoster(), e
 }
 
 async function runFirstWarMobilization(options = {}) {
+  return withCoalescedWarFlush(() => runFirstWarMobilizationInner(options));
+}
+async function runFirstWarMobilizationInner(options = {}) {
   const grants = await processFirstWarGrants();
   let bots = botRoster();
   const excluded = options.humanControlledBotIDs instanceof Set ? options.humanControlledBotIDs : new Set();

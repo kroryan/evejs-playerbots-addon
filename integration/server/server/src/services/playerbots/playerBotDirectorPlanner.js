@@ -93,8 +93,18 @@ function createPlanner(options = {}) {
     }
     // Bots that went to work (or left the roster) start fresh next time.
     for (const [id, row] of bots) {
-      if (!idleIDs.has(id)) { row.idleSince = 0; if (!inFlight.has(id)) row.failures = 0; }
+      if (!idleIDs.has(id)) {
+        row.idleSince = 0;
+        if (!inFlight.has(id)) {
+          row.failures = 0;
+          if (bots.size > 30_000 && row.nextTryAt <= now && now - row.lastTriedAt > 600_000) {
+            bots.delete(id);
+            urgent.delete(id);
+          }
+        }
+      }
     }
+    if (urgent.size > 30_000) urgent.clear();
     for (const [id, at] of inFlight) if (now - at > 120_000) inFlight.delete(id);
     const ready = idle.filter((bot) => {
       const id = positive(bot.id);
@@ -133,7 +143,13 @@ function createPlanner(options = {}) {
       queues.get(key).push(id);
     }
     for (const list of queues.values()) {
-      list.sort((a, b) => (entry(a).lastTriedAt - entry(b).lastTriedAt) || (entry(a).idleSince - entry(b).idleSince) || (random() - 0.5));
+      for (let i = list.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(random() * (i + 1));
+        const tmp = list[i];
+        list[i] = list[j];
+        list[j] = tmp;
+      }
+      list.sort((a, b) => (entry(a).lastTriedAt - entry(b).lastTriedAt) || (entry(a).idleSince - entry(b).idleSince));
     }
     const rosterBySpecialty = snapshot.rosterBySpecialty || {};
     const working = { ...(snapshot.workingBySpecialty || {}) };

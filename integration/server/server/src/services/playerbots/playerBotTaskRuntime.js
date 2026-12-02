@@ -554,8 +554,16 @@ function listQueuedTasksOfKind(kind) {
 // Pilots that alone can do a queued task (the owner of a PI colony, say).
 function listQueuedResourceOwners() {
   const owners = new Set();
-  for (const task of Object.values(readQueue().tasks)) {
-    if (task && task.status === "queued" && Number(task.resourceOwnerCharacterID) > 0) owners.add(Number(task.resourceOwnerCharacterID));
+  const queue = readQueue();
+  const index = getActiveTaskIndex(queue);
+  for (const bucket of index.queuedByKind.values()) {
+    for (let i = 0; i < bucket.entries.length; i += 1) {
+      const entry = bucket.entries[i];
+      const task = readQueueTask(queue, entry.key) || entry.task;
+      if (task && task.status === "queued" && Number(task.resourceOwnerCharacterID) > 0) {
+        owners.add(Number(task.resourceOwnerCharacterID));
+      }
+    }
   }
   return owners;
 }

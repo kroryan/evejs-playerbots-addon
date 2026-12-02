@@ -94,6 +94,7 @@ let directorRunQueue = Promise.resolve();
 let minimumProductiveWorkQueue = Promise.resolve();
 const relocationCandidateCache = new Map();
 let directorBotAssignmentsCache = null;
+const dirtyDirectorBotRows = new Set();
 let directorLegacyAssignmentsCache = null;
 let queuedColonySetupCountCache = null;
 let legacyCorporationNamesChecked = false;
@@ -159,6 +160,7 @@ function saveBotDirectorAssignment(characterID, entry) {
   });
   if (!result.success) throw new Error(result.errorMsg || "PLAYERBOT_DIRECTOR_BOT_STATE_WRITE_FAILED");
   assignments[key] = saved;
+  dirtyDirectorBotRows.add(`${DIRECTOR_BOT_ASSIGNMENT_PREFIX}${key}`);
   if (queuedColonySetupCountCache !== null) {
     const before = previous?.queuedColonySetup === true;
     const after = saved.queuedColonySetup === true;
@@ -193,6 +195,60 @@ function listQueuedColonySetupAssignments(characterIDs = null) {
   return result;
 }
 
+function flushRowsSyncOrTable(targetRepo, table, rowKeys) {
+  if (Array.isArray(rowKeys) && rowKeys.length > 0) {
+    if (targetRepo && typeof targetRepo.flushRowsSync === "function") {
+      try {
+        return targetRepo.flushRowsSync(table, rowKeys);
+      } catch (err) {
+        if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+          return { success: true, flushed: false, deferredToGroupSave: true };
+        }
+        throw err;
+      }
+    }
+    if (targetRepo && targetRepo.domain === "service:playerbots") {
+      try {
+        const gs = require("../../gameStore");
+        if (
+          gs &&
+          typeof gs.flushRowsSync === "function" &&
+          typeof gs.read === "function" &&
+          targetRepo.read(table, "/").data === gs.read(table, "/").data
+        ) {
+          return gs.flushRowsSync(table, rowKeys);
+        }
+      } catch (err) {
+        if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+          return { success: true, flushed: false, deferredToGroupSave: true };
+        }
+      }
+    }
+  }
+  try {
+    return targetRepo.flushTableSync(table);
+  } catch (err) {
+    if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+      return { success: true, flushed: false, deferredToGroupSave: true };
+    }
+    throw err;
+  }
+}
+
+function forgetRemovedPilotDirectorState(characterID) {
+  const id = Math.trunc(Number(characterID) || 0);
+  if (id <= 0) return;
+  const key = String(id);
+  dirtyDirectorBotRows.delete(`${DIRECTOR_BOT_ASSIGNMENT_PREFIX}${key}`);
+  if (directorBotAssignmentsCache && Object.prototype.hasOwnProperty.call(directorBotAssignmentsCache, key)) {
+    const prev = directorBotAssignmentsCache[key];
+    delete directorBotAssignmentsCache[key];
+    if (queuedColonySetupCountCache !== null && prev && prev.queuedColonySetup === true) {
+      queuedColonySetupCountCache = Math.max(0, queuedColonySetupCountCache - 1);
+    }
+  }
+}
+
 function saveState(state, options = {}) {
   // Migrate any legacy map into independent rows before replacing the old
   // director record. This keeps status across upgrades while making future
@@ -207,12 +263,15 @@ function saveState(state, options = {}) {
     if (all[rowKey]?.playerBotDirectorState) continue;
     const result = repo.write(TABLE, `/${rowKey}`, { playerBotDirectorState: { ...entry } });
     if (!result.success) throw new Error(result.errorMsg || "PLAYERBOT_DIRECTOR_BOT_STATE_MIGRATION_FAILED");
+    dirtyDirectorBotRows.add(rowKey);
   }
   delete state.bots;
   const result = repo.write(TABLE, DIRECTOR_PATH, state);
   if (!result.success) throw new Error(result.errorMsg || "PLAYERBOT_DIRECTOR_WRITE_FAILED");
   if (options && options.flush === false) return state;
-  const flush = repo.flushTableSync(TABLE);
+  const rowsToFlush = ["_director", ...dirtyDirectorBotRows];
+  dirtyDirectorBotRows.clear();
+  const flush = flushRowsSyncOrTable(repo, TABLE, rowsToFlush);
   if (!flush || flush.success !== true) throw new Error(flush && flush.errorMsg || "PLAYERBOT_DIRECTOR_FLUSH_FAILED");
   return state;
 }
@@ -247,7 +306,9 @@ async function flushDirectorTableDurable() {
       return;
     }
   }
-  const flush = repo.flushTableSync(TABLE);
+  const rowsToFlush = ["_director", ...dirtyDirectorBotRows];
+  dirtyDirectorBotRows.clear();
+  const flush = flushRowsSyncOrTable(repo, TABLE, rowsToFlush);
   if (!flush || flush.success !== true) {
     throw new Error((flush && flush.errorMsg) || "PLAYERBOT_DIRECTOR_FLUSH_FAILED");
   }
@@ -1016,22 +1077,15 @@ function enforceConcurrentWorkLimit(options = {}) {
       protectedEntries.add(entry);
     }
   }
-  const prioritized = [...entries].sort((left, right) =>
-    Number(humanControlledBotIDs.has(Number(right.characterID))) -
-      Number(humanControlledBotIDs.has(Number(left.characterID))) ||
-    Number(protectedEntries.has(right)) - Number(protectedEntries.has(left)) ||
-    Number(isFiniteDestinationWork(right)) - Number(isFiniteDestinationWork(left)) ||
-    workStagePriority(right) - workStagePriority(left) ||
-    (Date.parse(left.work.createdAt || "") || 0) - (Date.parse(right.work.createdAt || "") || 0));
   // With the director process, its lag-based working cap bounds the work;
   // this old global cap pausing running jobs would fight it.
   let processOwnsWork = false;
   try { processOwnsWork = require("./playerBotDirectorProcessRuntime").enabled(); } catch (_) { processOwnsWork = false; }
-  const entriesToPause = new Set(processOwnsWork ? [] : selectWorkToPause(entries, capacity.limit, protectedEntries, humanControlledBotIDs));
+  const entriesToPause = processOwnsWork ? [] : selectWorkToPause(entries, capacity.limit, protectedEntries, humanControlledBotIDs);
   // Per-system overflow is resolved by relocating idle bots. Do not pause
   // in-flight work just because an order temporarily brings in a visitor.
   let paused = 0;
-  for (const entry of prioritized.filter((entry) => entriesToPause.has(entry)).reverse()) {
+  for (const entry of entriesToPause.reverse()) {
     const reason = `Queued because autonomous work reached the global ${capacity.limit}-job capacity.`;
     const result = entry.source === "cycle"
       ? require("./playerBotIndustryCycleRuntime").pauseForCapacity(entry.characterID, reason)
@@ -3214,6 +3268,7 @@ function formatPlayerOrders() {
 
 module.exports = {
   clearAssignmentCooldowns,
+  forgetRemovedPilotDirectorState,
   _testing: { saveState, saveStateDurable, flushDirectorTableDurable, industryCoolingDown, marketOrderCapacityCoolingDown, emptySaleCoolingDown, upgradeCoolingDown, combatCoolingDown, countProductiveBots, onlineHumanCorporationIDs,
     chooseAssignment, chooseMiningAssignment, isFiniteDestinationWork, countBotRosterBySystem, applyRelocationReservations,
     chooseStructureMaintenanceAssignment,

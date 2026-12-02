@@ -66,6 +66,17 @@ function createPlayerBotDashboardRuntime(options = {}) {
   let onlineBotIDSet = new Set();
   let inSpaceBotIDSet = new Set();
   let autoworkCache = { enabled: true, seeding: { active: false } };
+  const MAX_DASHBOARD_CACHE_ENTRIES = 4096;
+  function setBoundedDashboardCache(map, key, value) {
+    if (map.has(key)) {
+      map.delete(key);
+    } else if (map.size >= MAX_DASHBOARD_CACHE_ENTRIES) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey !== undefined) map.delete(oldestKey);
+    }
+    map.set(key, value);
+    return value;
+  }
   let killboardSnapshot = null;
   let killboardSnapshotAtMs = 0;
   let killboardCharacterNames = new Map();
@@ -100,7 +111,7 @@ function createPlayerBotDashboardRuntime(options = {}) {
       if (killboardCharacterNames.has(id)) return killboardCharacterNames.get(id);
       const bot = botByID.get(id);
       const name = String(bot && bot.characterName || dashboardCharacter(id).characterName || `Pilot ${id}`);
-      killboardCharacterNames.set(id, name);
+      setBoundedDashboardCache(killboardCharacterNames, id, name);
       return name;
     };
     const corporationName = (corporationID) => {
@@ -109,7 +120,7 @@ function createPlayerBotDashboardRuntime(options = {}) {
       if (killboardCorporationNames.has(id)) return killboardCorporationNames.get(id);
       const corporation = corporations.getCorporationRecord(id);
       const name = String(corporation && corporation.corporationName || `Corporation ${id}`);
-      killboardCorporationNames.set(id, name);
+      setBoundedDashboardCache(killboardCorporationNames, id, name);
       return name;
     };
     const factionName = (factionID) => {
@@ -118,7 +129,7 @@ function createPlayerBotDashboardRuntime(options = {}) {
       if (killboardFactionNames.has(id)) return killboardFactionNames.get(id);
       const faction = typeof factions.getFactionRecord === "function" ? factions.getFactionRecord(id) : null;
       const name = String(faction && (faction.name || faction.factionName) || `Faction ${id}`);
-      killboardFactionNames.set(id, name);
+      setBoundedDashboardCache(killboardFactionNames, id, name);
       return name;
     };
     const isKnownCharacter = (characterID) => {
@@ -130,7 +141,7 @@ function createPlayerBotDashboardRuntime(options = {}) {
       const known = typeof characters.peekCharacterRecord === "function"
         ? Boolean(characters.peekCharacterRecord(id))
         : false;
-      killboardKnownCharacters.set(id, known);
+      setBoundedDashboardCache(killboardKnownCharacters, id, known);
       return known;
     };
     const typeName = (typeID) => {
@@ -139,7 +150,7 @@ function createPlayerBotDashboardRuntime(options = {}) {
       if (killboardTypeNames.has(id)) return killboardTypeNames.get(id);
       const type = typeRecord(id);
       const name = String(type && (type.name || type.typeName) || `Type ${id}`);
-      killboardTypeNames.set(id, name);
+      setBoundedDashboardCache(killboardTypeNames, id, name);
       return name;
     };
     const typeRecord = (typeID) => {
@@ -147,7 +158,7 @@ function createPlayerBotDashboardRuntime(options = {}) {
       if (!id) return null;
       if (killboardTypes.has(id)) return killboardTypes.get(id);
       const type = require("../inventory/itemTypeRegistry").resolveItemByTypeID(id) || null;
-      killboardTypes.set(id, type);
+      setBoundedDashboardCache(killboardTypes, id, type);
       return type;
     };
     const isNpcCorporation = (corporationID) => {
@@ -318,7 +329,7 @@ function createPlayerBotDashboardRuntime(options = {}) {
     if (!stationNames.has(id)) {
       let station = null;
       try { station = typeof worldData.getStationByID === "function" ? worldData.getStationByID(id) : null; } catch { station = null; }
-      stationNames.set(id, String(station && (station.stationName || station.itemName || station.name) || ""));
+      setBoundedDashboardCache(stationNames, id, String(station && (station.stationName || station.itemName || station.name) || ""));
     }
     return stationNames.get(id);
   }
@@ -343,7 +354,7 @@ function createPlayerBotDashboardRuntime(options = {}) {
     if (!typeNames.has(id)) {
       let type = null;
       try { type = require("../inventory/itemTypeRegistry").resolveItemByTypeID(id); } catch { type = null; }
-      typeNames.set(id, String(type && (type.name || type.typeName) || ""));
+      setBoundedDashboardCache(typeNames, id, String(type && (type.name || type.typeName) || ""));
     }
     return typeNames.get(id);
   }

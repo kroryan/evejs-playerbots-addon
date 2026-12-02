@@ -21,8 +21,14 @@ function isAssignedCourierContract(contract, identity = {}) {
   return Boolean(assigneeID && [characterID, corporationID, allianceID].includes(assigneeID));
 }
 
+function readCharacterRecord(characterID) {
+  const cs = require("../character/characterState");
+  const reader = cs && (cs.peekCharacterRecord || cs.readSharedCharacterRecord || cs.getCharacterRecord);
+  return (typeof reader === "function" ? reader(characterID) : null) || {};
+}
+
 function getBotIdentity(bot) {
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID);
   const corporationID = positiveID(character.corporationID || bot.corporationID);
   const corporation = require("../corporation/corporationState").getCorporationRecord(corporationID) || {};
   return {

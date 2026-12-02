@@ -17,8 +17,14 @@ function getCorporation(corporationID) {
   return require("../corporation/corporationState").getCorporationRecord(positiveID(corporationID)) || null;
 }
 
+function readCharacterRecord(characterID) {
+  const cs = require("../character/characterState");
+  const reader = cs && (cs.peekCharacterRecord || cs.readSharedCharacterRecord || cs.getCharacterRecord);
+  return (typeof reader === "function" ? reader(characterID) : null) || {};
+}
+
 function getCharacterCorporation(characterID) {
-  const character = require("../character/characterState").getCharacterRecord(positiveID(characterID)) || {};
+  const character = readCharacterRecord(positiveID(characterID));
   return positiveID(character.corporationID || character.corpID);
 }
 
@@ -107,7 +113,7 @@ function listConflictsInSystem(systemID) {
 
 function listConflictsForBot(bot) {
   if (!bot) return [];
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID);
   const corporationID = positiveID(character.corporationID || bot.corporationID);
   if (!corporationID) return [];
   const allianceID = getAllianceID(corporationID);
@@ -131,7 +137,7 @@ function isEligibleTarget(bot, entity, systemID) {
     entity.controllerOwnerID || entity.ownerID || entity.pilotCharacterID || entity.characterID);
   if (!targetCharacterID || targetCharacterID === positiveID(bot.characterID) ||
       positiveID(entity.typeID) === 670) return false;
-  const botCharacter = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const botCharacter = readCharacterRecord(bot.characterID);
   const ownCorporationID = positiveID(botCharacter.corporationID || bot.corporationID);
   const targetCorporationID = positiveID(entity.corporationID || entity.corpID) || getCharacterCorporation(targetCharacterID);
   if (!ownCorporationID || !targetCorporationID || areCorporationsAllied(ownCorporationID, targetCorporationID)) return false;
@@ -147,7 +153,7 @@ function isEligibleTarget(bot, entity, systemID) {
 
 function findNearestConflictBase(bot, maxHops = 24) {
   if (!bot) return { success: false, message: "Playerbot not found." };
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID);
   const startSystemID = positiveID(character.solarSystemID);
   if (!startSystemID) return { success: false, message: "Could not determine the bot's current system." };
   const space = require("./playerBotSpaceRuntime");
@@ -186,7 +192,7 @@ function findNearestConflictBase(bot, maxHops = 24) {
 }
 
 function hasOnlineConflictOpponent(bot, systemID = 0) {
-  const own = positiveID((require("../character/characterState").getCharacterRecord(bot && bot.characterID) || {}).corporationID || bot && bot.corporationID);
+  const own = positiveID(readCharacterRecord(bot && bot.characterID).corporationID || bot && bot.corporationID);
   const sessions = require("../chat/sessionRegistry").getSessions();
   const systems = systemID ? [positiveID(systemID)] : listConflictsForBot(bot).map((entry) => entry.systemID);
   for (const candidateSystemID of systems) {
@@ -194,7 +200,7 @@ function hasOnlineConflictOpponent(bot, systemID = 0) {
     for (const session of sessions) {
       const characterID = positiveID(session && (session.characterID || session.charID || session.charid));
       if (!characterID || characterID === positiveID(bot && bot.characterID)) continue;
-      const character = require("../character/characterState").getCharacterRecord(characterID) || {};
+      const character = readCharacterRecord(characterID);
       const targetCorporationID = positiveID(session.corporationID || session.corpid || character.corporationID);
       if (positiveID(character.solarSystemID) !== candidateSystemID ||
           positiveID(character.stationID || character.structureID) ||

@@ -833,6 +833,7 @@ function createPlayerBotAddonApiRuntime(options = {}) {
       cycle = {
         cycleID: `${now}-${crypto.randomBytes(8).toString("hex")}`,
         characterIDs,
+        characterIDSet: new Set(characterIDs),
         groups,
         memberCount: memberIDs.length,
         roster,
@@ -856,7 +857,10 @@ function createPlayerBotAddonApiRuntime(options = {}) {
         return;
       }
       const characterID = Number(stepMatch[2]);
-      if (!cycle.characterIDs.includes(characterID)) {
+      const cycleIDSet = cycle.characterIDSet instanceof Set
+        ? cycle.characterIDSet
+        : (cycle.characterIDSet = new Set(cycle.characterIDs));
+      if (!cycleIDSet.has(characterID)) {
         sendJson(response, 404, { error: "PLAYERBOT_NOT_IN_CYCLE" });
         return;
       }
@@ -926,9 +930,12 @@ function createPlayerBotAddonApiRuntime(options = {}) {
         return;
       }
       const body = await readBody(request);
+      const cycleIDSet = cycle.characterIDSet instanceof Set
+        ? cycle.characterIDSet
+        : (cycle.characterIDSet = new Set(cycle.characterIDs));
       const failedCharacterIDs = [...new Set((Array.isArray(body.failedCharacterIDs) ? body.failedCharacterIDs : [])
         .map((value) => Math.trunc(Number(value) || 0))
-        .filter((id) => cycle.characterIDs.includes(id) && !cycle.results.has(id)))];
+        .filter((id) => cycleIDSet.has(id) && !cycle.results.has(id)))];
       const failedIDSet = new Set(failedCharacterIDs);
       const failedStepsByID = new Map();
       for (const step of Array.isArray(body.failedSteps) ? body.failedSteps : []) {

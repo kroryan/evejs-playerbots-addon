@@ -14,6 +14,125 @@
 // playerBots table, and a reset interrupted by a restart resumes when asked
 // for its status or started again.
 
+function flushRowsSyncOrTable(targetRepo, table, rowKeys) {
+  if (Array.isArray(rowKeys) && rowKeys.length > 0) {
+    if (targetRepo && typeof targetRepo.flushRowsSync === "function") {
+      try {
+        return targetRepo.flushRowsSync(table, rowKeys);
+      } catch (err) {
+        if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+          return { success: true, flushed: false, deferredToGroupSave: true };
+        }
+        throw err;
+      }
+    }
+    if (targetRepo && targetRepo.domain === "service:playerbots") {
+      try {
+        const gs = require("../../gameStore");
+        if (
+          gs &&
+          typeof gs.flushRowsSync === "function" &&
+          typeof gs.read === "function" &&
+          targetRepo.read(table, "/").data === gs.read(table, "/").data
+        ) {
+          return gs.flushRowsSync(table, rowKeys);
+        }
+      } catch (err) {
+        if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+          return { success: true, flushed: false, deferredToGroupSave: true };
+        }
+      }
+    }
+  }
+  try {
+    return targetRepo.flushTableSync(table);
+  } catch (err) {
+    if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+      return { success: true, flushed: false, deferredToGroupSave: true };
+    }
+    throw err;
+  }
+}
+
+function cascadeRemoveBotRecords(targetRepo, tableName, rawCharacterID) {
+  const id = Math.trunc(Number(rawCharacterID) || 0);
+  if (!Number.isSafeInteger(id) || id <= 0 || !targetRepo) return [];
+  const perBotRowKeys = [
+    `_playerBotDirectorBot_${id}`,
+    `_playerBotInterrupt_${id}`,
+    `_playerBotSkillEvo_${id}`,
+    `_localDefenseDecision_${id}`,
+  ];
+  for (const key of perBotRowKeys) {
+    try {
+      targetRepo.remove(tableName, `/${key}`);
+    } catch (_) {}
+  }
+  try {
+    targetRepo.remove(tableName, `/_combatProgress/${id}`);
+    const cp = targetRepo.read(tableName, "/_combatProgress");
+    if (
+      cp &&
+      cp.success &&
+      cp.data &&
+      typeof cp.data === "object" &&
+      Object.prototype.hasOwnProperty.call(cp.data, String(id))
+    ) {
+      const nextCp = { ...cp.data };
+      delete nextCp[String(id)];
+      targetRepo.write(tableName, "/_combatProgress", nextCp);
+    }
+  } catch (_) {}
+  try {
+    const histTable = "playerBotOperationHistory";
+    if (typeof targetRepo.ensureTable === "function") targetRepo.ensureTable(histTable);
+    const removedHistKeys = [String(id)];
+    targetRepo.remove(histTable, `/${id}`);
+    const allHist = targetRepo.read(histTable, "/");
+    if (allHist && allHist.success && allHist.data && typeof allHist.data === "object") {
+      for (const [hKey, hEntry] of Object.entries(allHist.data)) {
+        if (hKey !== String(id) && hEntry && Number(hEntry.characterID) === id) {
+          targetRepo.remove(histTable, `/${hKey}`);
+          removedHistKeys.push(hKey);
+        }
+      }
+    }
+    flushRowsSyncOrTable(targetRepo, histTable, removedHistKeys);
+  } catch (_) {}
+  try { require("./playerBotInterruptRuntime").forgetPilot?.(id); } catch (_) {}
+  try { require("./playerBotCombatProgressRuntime").forgetPilot?.(id); } catch (_) {}
+  try { require("./playerBotDirectorRuntime").forgetRemovedPilotDirectorState?.(id); } catch (_) {}
+  try { require("./playerBotOperationRuntime").forgetRemovedPilotOperationHistory?.(id); } catch (_) {}
+  try {
+    const fitSkills = require("./playerBotFitSkills");
+    fitSkills._testing?.evoStateCache?.delete?.(id);
+    fitSkills._testing?.lastCheckedAt?.delete?.(id);
+  } catch (_) {}
+  try { require("./playerBotFitCatalogRuntime").forget?.({ characterID: id }); } catch (_) {}
+  const extraFlushedKeys = [];
+  try {
+    const cf = targetRepo.read(tableName, "/_playerBotCatalogFits");
+    if (
+      cf &&
+      cf.success &&
+      cf.data &&
+      typeof cf.data === "object" &&
+      Object.prototype.hasOwnProperty.call(cf.data, String(id))
+    ) {
+      const nextCf = { ...cf.data };
+      delete nextCf[String(id)];
+      targetRepo.write(tableName, "/_playerBotCatalogFits", nextCf);
+      extraFlushedKeys.push("_playerBotCatalogFits");
+    }
+  } catch (_) {}
+  return [
+    ...perBotRowKeys,
+    `_combatProgress\u001f${id}`,
+    "_combatProgress",
+    ...extraFlushedKeys,
+  ];
+}
+
 const TABLE = "playerBots";
 const STATE_PATH = "/_rosterReset";
 const CONFIRMATION = "DELETE ALL BOTS";
@@ -64,7 +183,7 @@ function readState() {
 function writeState(state) {
   deps.repo.ensureTable(TABLE);
   deps.repo.write(TABLE, STATE_PATH, state);
-  deps.repo.flushTableSync(TABLE);
+  flushRowsSyncOrTable(deps.repo, TABLE, ["_rosterReset"]);
   return state;
 }
 
@@ -209,6 +328,13 @@ async function removePilot(characterID) {
   deps.operations().retireOperationForRemovedPilot(characterID, "The pilot was removed by a roster reset.");
   deps.cycles().retireCycleForRemovedPilot(characterID, "The pilot was removed by a roster reset.");
   bots.removeBotRecord(characterID);
+  if (deps && deps.repo) {
+    const numericPilotID = Math.trunc(Number(characterID) || 0);
+    if (numericPilotID > 0) {
+      const cascadedRows = cascadeRemoveBotRecords(deps.repo, TABLE, numericPilotID);
+      flushRowsSyncOrTable(deps.repo, TABLE, [String(numericPilotID), ...cascadedRows]);
+    }
+  }
   space.releaseActor(characterID);
   if (!character || character.isDeleted) return { success: true };
   // Bots are removed at once; the biomass timer is for human players.

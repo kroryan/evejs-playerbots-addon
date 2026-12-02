@@ -1,6 +1,15 @@
 "use strict";
 
-const { getCharacterRecord, readSharedCharacterRecord, getActiveShipRecord } = require("../character/characterState");
+const characterState = require("../character/characterState");
+const { getActiveShipRecord } = characterState;
+function readCharacterRecord(characterID) {
+  const reader = characterState.peekCharacterRecord || characterState.readSharedCharacterRecord || characterState.getCharacterRecord;
+  return typeof reader === "function" ? reader(characterID) : null;
+}
+function readNormalizedCharacterRecord(characterID) {
+  const reader = characterState.readSharedCharacterRecord || characterState.peekCharacterRecord || characterState.getCharacterRecord;
+  return typeof reader === "function" ? reader(characterID) : null;
+}
 const playerBots = require("./playerBotRuntime");
 const spaceRuntime = require("../../space/runtime");
 const worldData = require("../../space/worldData");
@@ -435,7 +444,7 @@ function syncActorSession(session, character, fallbackCharacterID = 0) {
 function getActorSession(bot) {
   const characterID = normalizePositiveID(bot && bot.characterID);
   if (!characterID) throw new Error("PLAYERBOT_CHARACTER_ID_REQUIRED");
-  const character = readSharedCharacterRecord(characterID);
+  const character = readNormalizedCharacterRecord(characterID);
   if (!character) throw new Error(`PLAYERBOT_CHARACTER_NOT_FOUND:${characterID}`);
   let session = actorSessions.get(characterID);
   if (!session) {
@@ -610,7 +619,7 @@ function ensureActorInSpace(bot, options = {}) {
   if (isDockedSession(session)) {
     throw new Error("PLAYERBOT_DOCKED_USE_UNDOCK");
   }
-  const character = getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID) || {};
   const ship = getActiveShipRecord(bot.characterID);
   const systemID = normalizePositiveID(character.solarSystemID);
   if (!ship || !systemID) throw new Error("PLAYERBOT_SPACE_SHIP_UNAVAILABLE");
@@ -735,7 +744,7 @@ function getHumanConnectedCorporationIDs() {
     const characterID = normalizePositiveID(session.characterID || session.charID || session.charid);
     if (!characterID) continue;
     const corporationID = normalizePositiveID(session.corporationID || session.corpid ||
-      readSharedCharacterRecord(characterID)?.corporationID);
+      readCharacterRecord(characterID)?.corporationID);
     if (corporationID) corporationIDs.add(corporationID);
   }
   return corporationIDs;
@@ -851,7 +860,7 @@ function playerAreaBots(bots) {
   if (!watched.size) return { own, ring };
   const playerSystems = playerSystemIDs();
   for (const bot of bots) {
-    const systemID = normalizePositiveID((getCharacterRecord(bot.characterID) || {}).solarSystemID);
+    const systemID = normalizePositiveID((readCharacterRecord(bot.characterID) || {}).solarSystemID);
     if (!watched.has(systemID)) continue;
     (playerSystems.has(systemID) ? own : ring).push(Number(bot.characterID));
   }
@@ -1083,7 +1092,7 @@ function undock(bot, options = {}) {
       data: attached,
     };
   }
-  const character = getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID) || {};
   const capacityError = systemActorCapacityError(bot, character.solarSystemID, options);
   if (capacityError) {
     return { success: false, capacityQueued: true, message: capacityError.message };
@@ -1221,7 +1230,7 @@ function dock(bot, stationID) {
     }
     const BeyonceService = require("../ship/beyonceService");
     new BeyonceService().Handle_CmdDock([numericStationID], session);
-    const character = getCharacterRecord(bot.characterID) || {};
+    const character = readCharacterRecord(bot.characterID) || {};
     const docked = normalizePositiveID(character.stationID) === numericStationID ||
       normalizePositiveID(character.structureID) === numericStationID;
     log.info(
@@ -1354,7 +1363,7 @@ function previewSystemRoute(bot, destinationSystemID) {
   if (!destinationID || !worldData.getSolarSystemByID(destinationID)) {
     return { success: false, message: "Destination system ID does not exist." };
   }
-  const character = getCharacterRecord(bot && bot.characterID) || {};
+  const character = readCharacterRecord(bot && bot.characterID) || {};
   const session = getActorSession(bot);
   const currentSystemID = normalizePositiveID(session.solarsystemid || character.solarSystemID);
   const route = findStargateRoute(currentSystemID, destinationID);
@@ -1887,7 +1896,7 @@ function lockTarget(bot, targetID) {
 }
 
 function getBotLocation(bot) {
-  const character = getCharacterRecord(bot && bot.characterID) || {};
+  const character = readCharacterRecord(bot && bot.characterID) || {};
   const session = actorSessions.get(normalizePositiveID(bot && bot.characterID));
   if (session && session._space && spaceRuntime.getSceneForSession(session)) {
     return `in space (${session.solarsystemid})`;
@@ -1903,7 +1912,7 @@ function getBotLocation(bot) {
 // never creates a session or registers a bot as present just to display it.
 function getBotPresenceInfo(bot, characterRecord = null) {
   const characterID = normalizePositiveID(bot && bot.characterID);
-  const character = characterRecord || (characterID ? getCharacterRecord(characterID) || {} : {});
+  const character = characterRecord || (characterID ? readCharacterRecord(characterID) || {} : {});
   const session = characterID ? actorSessions.get(characterID) || null : null;
   const scene = session && session._space ? spaceRuntime.getSceneForSession(session) : null;
   const entity = scene && session ? scene.getShipEntityForSession(session) : null;

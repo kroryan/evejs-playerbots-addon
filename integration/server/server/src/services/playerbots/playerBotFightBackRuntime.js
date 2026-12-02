@@ -101,6 +101,26 @@ function huntingCorporations(playerCharacterID, now = Date.now()) {
   return Object.entries(entry.corporations || {}).filter(([, until]) => Number(until) > now).map(([id]) => positive(id));
 }
 
+const MAX_COOLDOWN_CACHE_ENTRIES = 5_000;
+const MAX_REACH_CACHE_ENTRIES = 2_000;
+
+function trimMap(map, max = MAX_COOLDOWN_CACHE_ENTRIES) {
+  while (map && map.size > max) {
+    map.delete(map.keys().next().value);
+  }
+}
+
+function readCharacterRecord(characterID) {
+  const chars = deps.characters();
+  const reader = chars && (chars.peekCharacterRecord || chars.readSharedCharacterRecord || chars.getCharacterRecord);
+  return (typeof reader === "function" ? reader(characterID) : null) || {};
+}
+
+function peekBotOperation(characterID) {
+  const ops = deps.operations();
+  return typeof ops.peekOperation === "function" ? ops.peekOperation(characterID) : ops.getOperation(characterID);
+}
+
 // Systems within `hops` jumps of a corporation's territory or, failing that,
 // its home station. Cached for a minute per corporation.
 const reachCache = new Map();
@@ -128,6 +148,7 @@ function homeReach(corporationID, hops) {
     } catch (_) { systems = null; }
   }
   reachCache.set(key, { at: Date.now(), systems: systems || new Set() });
+  trimMap(reachCache, MAX_REACH_CACHE_ENTRIES);
   return systems || new Set();
 }
 
@@ -181,6 +202,7 @@ function engage(bot, targetEntityID, options = {}) {
   const kit = armament(bot, attached);
   if (!kit.armed) return { engaged: false, reason: "unarmed" };
   lastEngage.set(key, Date.now());
+  trimMap(lastEngage, MAX_COOLDOWN_CACHE_ENTRIES);
   const session = attached.session;
   try {
     const result = require("./playerBotCombatStepRuntime").step(bot, targetID, { force: true });
@@ -221,7 +243,7 @@ function engage(bot, targetEntityID, options = {}) {
 }
 
 function corporationOf(characterID) {
-  const record = deps.characters().getCharacterRecord(positive(characterID)) || {};
+  const record = readCharacterRecord(positive(characterID));
   return { corporationID: positive(record.corporationID), allianceID: positive(record.allianceID) };
 }
 
@@ -331,8 +353,19 @@ function scanIntruders(now = Date.now()) {
     if (!bySystem.has(intruder.systemID)) bySystem.set(intruder.systemID, []);
     bySystem.get(intruder.systemID).push(intruder);
   }
+  trimMap(lastEngage, MAX_COOLDOWN_CACHE_ENTRIES);
+  trimMap(lastWarn, MAX_COOLDOWN_CACHE_ENTRIES);
+  trimMap(lastRecall, MAX_COOLDOWN_CACHE_ENTRIES);
+  trimMap(reachCache, MAX_REACH_CACHE_ENTRIES);
   let engaged = 0;
-  for (const bot of roster()) {
+  const activeSpace = typeof deps.space().inSpaceActors === "function" ? [...deps.space().inSpaceActors()] : null;
+  const candidateBots = activeSpace
+    ? activeSpace
+      .filter(([, sysID]) => bySystem.has(positive(sysID)))
+      .map(([id]) => deps.bots().getBotByCharacterID(positive(id)))
+      .filter(Boolean)
+    : roster();
+  for (const bot of candidateBots) {
     if (!bot || bot.status === "paused" || bot.autonomyPaused === true) continue;
     const presence = deps.space().getBotPresenceInfo(bot);
     if (!presence || !presence.inSpace) continue;
@@ -350,7 +383,7 @@ function scanIntruders(now = Date.now()) {
       if (intruder.hunters >= MAX_HUNTERS_PER_INTRUDER) continue;
       // Only fighting pilots go hunting: security, piracy and armed miners.
       if (!["security", "piracy"].includes(bot.specialty)) {
-        const job = deps.operations().getOperation(bot.characterID);
+        const job = peekBotOperation(bot.characterID);
         if (!job || job.kind !== "mine") continue;
       }
       const result = engage(bot, intruder.shipID);
@@ -390,6 +423,7 @@ function warnAndDispatch(intruders, now) {
       const key = `${corporationID}:${intruder.characterID}`;
       if (now - Number(lastWarn.get(key) || 0) >= WARN_EVERY_MS) {
         lastWarn.set(key, now);
+        trimMap(lastWarn, MAX_COOLDOWN_CACHE_ENTRIES);
         const speaker = members[0];
         try { deps.chat().onSighting(speaker, { playerCharacterID: intruder.characterID, systemID: intruder.systemID }); } catch (_) { /* chat is best effort */ }
         try { require("./playerBotBrainBridge").noteEvent("sighting", { corporationID, playerCharacterID: intruder.characterID, systemID: intruder.systemID }); } catch (_) { /* optional */ }
@@ -420,7 +454,7 @@ function recallMiners(members, intruder) {
   for (const bot of members) {
     const presence = deps.space().getBotPresenceInfo(bot);
     if (!presence || !presence.inSpace || positive(presence.solarSystemID) !== intruder.systemID) continue;
-    const job = deps.operations().getOperation(bot.characterID);
+    const job = peekBotOperation(bot.characterID);
     if (!job || !["active", "holding"].includes(job.status) || !["mine", "haul", "sell", "pi-collect", "gather"].includes(job.kind)) continue;
     let armed = false;
     try { armed = armament(bot, deps.space().getActorSpace(bot)).armed; } catch (_) { armed = false; }
@@ -428,6 +462,7 @@ function recallMiners(members, intruder) {
     const id = positive(bot.characterID);
     if (Date.now() - Number(lastRecall.get(id) || 0) < RECALL_EVERY_MS) continue;
     lastRecall.set(id, Date.now());
+    trimMap(lastRecall, MAX_COOLDOWN_CACHE_ENTRIES);
     try {
       if (job.kind === "mine") deps.operations().setMiningIncomingThreat(bot.characterID, intruder.shipID, { action: "retreat", attackerCharacterID: intruder.characterID, receivedAtMs: Date.now() });
       else deps.operations().requestThreatRetreat(bot.characterID, intruder.shipID, "hostile pilot in system");
@@ -441,7 +476,7 @@ function dispatchHunters(members, intruder) {
   for (const bot of members) {
     if (sent >= MAX_HUNT_DISPATCH) break;
     if (!["security", "piracy"].includes(bot.specialty) || bot.status === "paused" || bot.autonomyPaused === true) continue;
-    const job = deps.operations().getOperation(bot.characterID);
+    const job = peekBotOperation(bot.characterID);
     if (job && job.kind === "hunt" && ["active", "holding"].includes(job.status)) { sent += 1; continue; }
     if (job && ["active", "holding"].includes(job.status) && !(job.kind === "combat" && !job.siteInstanceID)) continue;
     const presence = deps.space().getBotPresenceInfo(bot);

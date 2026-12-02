@@ -260,12 +260,61 @@ function getAutonomySnapshot() {
     : null;
 }
 
+function flushRowsSyncOrTable(targetRepo, table, rowKeys) {
+  if (Array.isArray(rowKeys) && rowKeys.length > 0) {
+    if (targetRepo && typeof targetRepo.flushRowsSync === "function") {
+      try {
+        return targetRepo.flushRowsSync(table, rowKeys);
+      } catch (err) {
+        if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+          return { success: true, flushed: false, deferredToGroupSave: true };
+        }
+        throw err;
+      }
+    }
+    if (targetRepo && targetRepo.domain === "service:playerbots") {
+      try {
+        const gs = require("../../gameStore");
+        if (
+          gs &&
+          typeof gs.flushRowsSync === "function" &&
+          typeof gs.read === "function" &&
+          targetRepo.read(table, "/").data === gs.read(table, "/").data
+        ) {
+          return gs.flushRowsSync(table, rowKeys);
+        }
+      } catch (err) {
+        if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+          return { success: true, flushed: false, deferredToGroupSave: true };
+        }
+      }
+    }
+  }
+  try {
+    return targetRepo.flushTableSync(table);
+  } catch (err) {
+    if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+      return { success: true, flushed: false, deferredToGroupSave: true };
+    }
+    throw err;
+  }
+}
+
+function readCharacterRecord(characterID, characterState = require("../character/characterState")) {
+  const reader = characterState && (
+    characterState.peekCharacterRecord ||
+    characterState.readSharedCharacterRecord ||
+    characterState.getCharacterRecord
+  );
+  return (typeof reader === "function" ? reader(characterID) : null) || {};
+}
+
 function saveAutonomySnapshot(snapshot) {
   const result = repo.write(TABLE, "/_autonomy", snapshot);
   if (!result.success) {
     throw new Error(result.errorMsg || "PLAYERBOT_AUTONOMY_WRITE_FAILED");
   }
-  const flush = repo.flushTableSync(TABLE);
+  const flush = flushRowsSyncOrTable(repo, TABLE, ["_autonomy"]);
   if (!flush || flush.success !== true) {
     throw new Error(flush && flush.errorMsg || "PLAYERBOT_AUTONOMY_FLUSH_FAILED");
   }
@@ -380,7 +429,7 @@ const FLEET_WAIT_RETRY_MS = 3_000;
 function commanderWaitsForFleet(characterID) {
   try {
     const fleets = require("./playerBotFleetCommandRuntime");
-    const character = require("../character/characterState").getCharacterRecord(Number(characterID)) || {};
+    const character = readCharacterRecord(Number(characterID));
     const docked = Number(character.stationID || character.structureID) > 0;
     return fleets.commanderShouldWait(characterID, docked ? "undock" : "jump",
       docked ? "" : String(Number(character.solarSystemID) || 0)) === true;
@@ -564,7 +613,7 @@ async function handleNavigationJob(job = {}) {
 // (payload.urgent), so it reacts in seconds, not behind out-of-sight work.
 function urgentPilot(characterID) {
   try {
-    const record = require("../character/characterState").getCharacterRecord(characterID) || {};
+    const record = readCharacterRecord(characterID);
     const systemID = Math.trunc(Number(record.solarSystemID) || 0);
     if (!systemID) return false;
     const watched = require("./playerBotQuietTravelRuntime").playerSystems();
@@ -810,8 +859,10 @@ async function wakeStep(characterID) {
 }
 
 function activeWorkOf(characterID) {
-  const operation = require("./playerBotOperationRuntime").getOperation(characterID);
-  const cycle = require("./playerBotIndustryCycleRuntime").getCycle(characterID);
+  const opMod = require("./playerBotOperationRuntime");
+  const cycMod = require("./playerBotIndustryCycleRuntime");
+  const operation = typeof opMod.peekOperation === "function" ? opMod.peekOperation(characterID) : opMod.getOperation(characterID);
+  const cycle = typeof cycMod.peekCycle === "function" ? cycMod.peekCycle(characterID) : cycMod.getCycle(characterID);
   return {
     operation: operation && ["active", "holding"].includes(operation.status) ? operation : null,
     cycle: cycle && ["active", "holding"].includes(cycle.status) ? cycle : null,
@@ -1807,7 +1858,7 @@ function formatAutonomyStatus(options = {}) {
 
   const allRoster = bots.map((bot) => {
     const characterID = Number(bot.characterID) || 0;
-    const character = characterState.getCharacterRecord(characterID) || {};
+    const character = readCharacterRecord(characterID, characterState);
     const corporationID = Number(character.corporationID || bot.corporationID) || 0;
     if (!corporationByID.has(corporationID)) {
       corporationByID.set(corporationID, corporationID ? corporations.getCorporationRecord(corporationID) || {} : {});

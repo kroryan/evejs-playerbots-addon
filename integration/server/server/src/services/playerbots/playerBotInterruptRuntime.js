@@ -11,6 +11,46 @@ const priority = (intent) =>
     ? priorities.retreat
     : priorities[intent?.kind] || 0;
 
+function flushRowsSyncOrTable(targetRepo, table, rowKeys) {
+  if (Array.isArray(rowKeys) && rowKeys.length > 0) {
+    if (targetRepo && typeof targetRepo.flushRowsSync === "function") {
+      try {
+        return targetRepo.flushRowsSync(table, rowKeys);
+      } catch (err) {
+        if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+          return { success: true, flushed: false, deferredToGroupSave: true };
+        }
+        throw err;
+      }
+    }
+    if (targetRepo && targetRepo.domain === "service:playerbots") {
+      try {
+        const gs = require("../../gameStore");
+        if (
+          gs &&
+          typeof gs.flushRowsSync === "function" &&
+          typeof gs.read === "function" &&
+          targetRepo.read(table, "/").data === gs.read(table, "/").data
+        ) {
+          return gs.flushRowsSync(table, rowKeys);
+        }
+      } catch (err) {
+        if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+          return { success: true, flushed: false, deferredToGroupSave: true };
+        }
+      }
+    }
+  }
+  try {
+    return targetRepo.flushTableSync(table);
+  } catch (err) {
+    if (err && err.code === "GAMESTORE_SAVE_CALL_REFUSED") {
+      return { success: true, flushed: false, deferredToGroupSave: true };
+    }
+    throw err;
+  }
+}
+
 function resolveInterruptDurableFlush(repo) {
   if (process.env.EVEJS_MOD_EVEJS_PLAYERBOTS_DURABLE_ASYNC_FLUSH === "0") return null;
   if (repo && typeof repo.flushTableDurable === "function") {
@@ -46,7 +86,7 @@ function warnInterruptFlushFailure(errorMsg) {
   }
 }
 
-function flushInterruptTable(repo) {
+function flushInterruptTable(repo, rowKey = "") {
   const durableFlush = resolveInterruptDurableFlush(repo);
   if (durableFlush) {
     try {
@@ -66,13 +106,15 @@ function flushInterruptTable(repo) {
       return;
     }
   }
-  const flushed = repo.flushTableSync("playerBots");
+  const flushed = rowKey
+    ? flushRowsSyncOrTable(repo, "playerBots", [rowKey])
+    : flushRowsSyncOrTable(repo, "playerBots", []);
   if (!flushed?.success) {
     throw new Error(flushed?.errorMsg || "PLAYERBOT_INTERRUPT_FLUSH_FAILED");
   }
 }
 
-async function flushInterruptTableDurable(repo) {
+async function flushInterruptTableDurable(repo, rowKey = "") {
   const durableFlush = resolveInterruptDurableFlush(repo);
   if (durableFlush) {
     const flushed = await durableFlush("playerBots");
@@ -81,7 +123,9 @@ async function flushInterruptTableDurable(repo) {
     }
     return;
   }
-  const flushed = repo.flushTableSync("playerBots");
+  const flushed = rowKey
+    ? flushRowsSyncOrTable(repo, "playerBots", [rowKey])
+    : flushRowsSyncOrTable(repo, "playerBots", []);
   if (!flushed?.success) {
     throw new Error(flushed?.errorMsg || "PLAYERBOT_INTERRUPT_FLUSH_FAILED");
   }
@@ -90,20 +134,40 @@ async function flushInterruptTableDurable(repo) {
 function createRuntime(repo) {
   const owners = new Map();
   const applying = new Set();
+  let pendingSet = null;
+  function ensurePendingSet() {
+    if (pendingSet === null) {
+      repo.ensureTable("playerBots");
+      const result = repo.read("playerBots", "/");
+      pendingSet = new Set();
+      for (const [key, value] of Object.entries((result && result.data) || {})) {
+        if (key.startsWith(PREFIX) && value?.pending) {
+          const pid = Number(key.slice(PREFIX.length));
+          if (pid > 0) pendingSet.add(pid);
+        }
+      }
+    }
+    return pendingSet;
+  }
   function read(id) {
     const result = repo.read("playerBots", `/${PREFIX}${Number(id)}`);
     return (result.success && result.data) || { generation: 0, pending: null };
   }
   function write(id, state) {
     repo.ensureTable("playerBots");
+    const numericID = Number(id);
     const result = repo.write(
       "playerBots",
-      `/${PREFIX}${Number(id)}`,
+      `/${PREFIX}${numericID}`,
       clone(state),
     );
     if (!result.success)
       throw new Error(result.errorMsg || "PLAYERBOT_INTERRUPT_WRITE_FAILED");
-    flushInterruptTable(repo);
+    if (pendingSet !== null && numericID > 0) {
+      if (state && state.pending) pendingSet.add(numericID);
+      else pendingSet.delete(numericID);
+    }
+    flushInterruptTable(repo, `${PREFIX}${numericID}`);
   }
   const requestDurable = async (id, intent) => {
     id = Number(id);
@@ -128,7 +192,8 @@ function createRuntime(repo) {
       owner.cancelled = true;
       owner.cancel({ interrupted: true, generation });
     }
-    await flushInterruptTableDurable(repo);
+    if (pendingSet !== null) pendingSet.add(id);
+    await flushInterruptTableDurable(repo, `${PREFIX}${Number(id)}`);
     return clone(state.pending);
   };
   function request(id, intent) {
@@ -185,11 +250,42 @@ function createRuntime(repo) {
     );
   }
   function pendingIDs() {
-    const result = repo.read("playerBots", "/");
-    return Object.entries(result.data || {})
-      .filter(([key, value]) => key.startsWith(PREFIX) && value?.pending)
-      .map(([key]) => Number(key.slice(PREFIX.length)))
-      .filter((id) => id > 0);
+    return [...ensurePendingSet()];
+  }
+  function clear(id, options = {}) {
+    const numericID = Number(id);
+    if (!Number.isSafeInteger(numericID) || numericID <= 0) return false;
+    repo.ensureTable("playerBots");
+    const existing = read(numericID);
+    const hadPending = Boolean(existing && existing.pending);
+    if (options && options.removeRow === true) {
+      repo.remove("playerBots", `/${PREFIX}${numericID}`);
+    } else if (hadPending) {
+      const result = repo.write("playerBots", `/${PREFIX}${numericID}`, {
+        generation: Number(existing.generation || 0),
+        pending: null,
+        clearedAtMs: Date.now(),
+      });
+      if (!result.success) {
+        throw new Error(result.errorMsg || "PLAYERBOT_INTERRUPT_WRITE_FAILED");
+      }
+    } else {
+      if (pendingSet !== null) pendingSet.delete(numericID);
+      return false;
+    }
+    if (pendingSet !== null) pendingSet.delete(numericID);
+    if (!options || options.flush !== false) {
+      flushInterruptTable(repo, `${PREFIX}${numericID}`);
+    }
+    return true;
+  }
+  function forgetPilot(id) {
+    const numericID = Number(id);
+    if (numericID > 0) {
+      if (pendingSet !== null) pendingSet.delete(numericID);
+      owners.delete(numericID);
+      applying.delete(numericID);
+    }
   }
   function drain(id, apply) {
     id = Number(id);
@@ -218,7 +314,10 @@ function createRuntime(repo) {
   }
   return {
     request,
+    set: request,
     requestDurable,
+    clear,
+    forgetPilot,
     acquire,
     release,
     current,
@@ -246,7 +345,10 @@ function runtime() {
 module.exports = { createRuntime };
 for (const name of [
   "request",
+  "set",
   "requestDurable",
+  "clear",
+  "forgetPilot",
   "acquire",
   "release",
   "current",

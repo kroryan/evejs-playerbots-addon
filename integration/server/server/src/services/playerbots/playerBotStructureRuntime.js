@@ -8,6 +8,15 @@
 const worldData = require("../../space/worldData");
 const { HAULER_TYPE_IDS } = require("./playerBotTransportHulls");
 
+function readCharacterRecord(characterID, characterState = require("../character/characterState")) {
+  const reader = characterState && (
+    characterState.peekCharacterRecord ||
+    characterState.readSharedCharacterRecord ||
+    characterState.getCharacterRecord
+  );
+  return (typeof reader === "function" ? reader(characterID) : null) || {};
+}
+
 const MAX_DEPLOYMENT_ROUTE_HOPS = 24;
 const POSITION_SEARCH_RADII = Object.freeze([12_000, 25_000, 50_000, 100_000, 250_000, 500_000, 750_000]);
 const POSITION_DIRECTIONS = 16;
@@ -144,7 +153,7 @@ function findStructurePackage(bot) {
 // never used by this autonomous purchase path.
 function canFundStructureLogisticsUpgradeWithSeedCapital(bot, upgradeBudget) {
   if (!bot || !positiveID(bot.characterID)) return false;
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID);
   const corporationID = positiveID(character.corporationID || bot.corporationID);
   if (!corporationID) return false;
   const balance = Number(require("../account/walletState").getCharacterWallet(bot.characterID)?.balance) || 0;
@@ -175,7 +184,7 @@ function decideServiceProvisionFunding(maintenance, maxSpend, profit, balance) {
 function isMissingCorporationHeadquarters(bot) {
   const characterID = positiveID(bot && bot.characterID);
   const corporationID = positiveID(
-    (characterID ? require("../character/characterState").getCharacterRecord(characterID) : {}).corporationID ||
+    (characterID ? readCharacterRecord(characterID) : {}).corporationID ||
       bot && bot.corporationID,
   );
   if (!corporationID) return false;
@@ -226,7 +235,7 @@ function getHeadquartersPriority(bot) {
   if (!bot) return 1;
   const characterID = positiveID(bot.characterID);
   const corporationID = positiveID(
-    (require("../character/characterState").getCharacterRecord(characterID) || {}).corporationID || bot.corporationID,
+    readCharacterRecord(characterID).corporationID || bot.corporationID,
   );
   if (!characterID || !corporationID) return 1;
   if (!isMissingCorporationHeadquarters(bot)) {
@@ -270,7 +279,7 @@ function findAutonomousPurchasePlan(bot) {
 
 function buildAutonomousPurchasePlan(bot) {
   if (!isStructureManager(bot)) return null;
-  const corporationID = positiveID((require("../character/characterState").getCharacterRecord(bot.characterID) || {}).corporationID || bot.corporationID);
+  const corporationID = positiveID(readCharacterRecord(bot.characterID).corporationID || bot.corporationID);
   if (!corporationID) return null;
   const typeID = positiveID(
     AUTONOMOUS_STRUCTURE_TYPE_BY_SPECIALTY[String(bot.specialty || "").toLowerCase()] ||
@@ -369,7 +378,7 @@ function buildAutonomousPurchasePlan(bot) {
 
 function findCoreInstallPlan(bot) {
   if (!bot) return null;
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID);
   const corporationID = positiveID(character.corporationID || bot.corporationID);
   if (!corporationID || !isStructureManager(bot)) return null;
   const states = require("../structure/structureConstants").STRUCTURE_STATE;
@@ -434,7 +443,7 @@ function startCoreInstall(bot, plan, tools = {}) {
       Number(structure.state) !== Number(require("../structure/structureConstants").STRUCTURE_STATE.ONLINING_VULNERABLE)) {
     return { success: false, message: `Structure ${plan.structureID} is not awaiting its Quantum Core in the dockable onlining-vulnerable state.` };
   }
-  const corporationID = positiveID((require("../character/characterState").getCharacterRecord(bot.characterID) || {}).corporationID || bot.corporationID);
+  const corporationID = positiveID(readCharacterRecord(bot.characterID).corporationID || bot.corporationID);
   if (Number(structure.ownerCorpID || structure.ownerID) !== corporationID) {
     return { success: false, message: `${bot.characterName}'s persisted corporation does not own structure ${plan.structureID}.` };
   }
@@ -601,7 +610,7 @@ function coreInstallIsReconciled(operation, bot) {
   const structureState = require("../structure/structureState");
   const structure = structureState.getStructureByID(positiveID(operation.structureID));
   const item = require("../inventory/itemStore").findItemById(positiveID(operation.coreItemID));
-  const corporationID = positiveID((require("../character/characterState").getCharacterRecord(bot.characterID) || {}).corporationID || bot.corporationID);
+  const corporationID = positiveID(readCharacterRecord(bot.characterID).corporationID || bot.corporationID);
   return Boolean(structure && structure.hasQuantumCore === true && item &&
     Number(item.typeID) === Number(operation.coreTypeID) &&
     Number(item.ownerID) === corporationID &&
@@ -788,7 +797,7 @@ async function ensureCoreTransport(operation, bot, kit, core) {
 
 async function advanceCoreInstall(operation, bot, kit) {
   if (!isStructureManager(bot)) return kit.block(operation, "blocked", "Persisted corporation authority no longer permits Quantum Core installation.");
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID);
   const corporationID = positiveID(character.corporationID || bot.corporationID);
   const structureState = require("../structure/structureState");
   const structure = structureState.getStructureByID(positiveID(operation.structureID));
@@ -898,7 +907,7 @@ async function advanceCoreInstall(operation, bot, kit) {
 
 function findStructureMaintenancePlan(bot) {
   if (!bot) return null;
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID);
   const corporationID = positiveID(character.corporationID || bot.corporationID);
   if (!corporationID || !isStructureManager(bot)) return null;
   const caretaker = getStructureCaretakerAssignment(corporationID);
@@ -1074,7 +1083,7 @@ function findStructureMaintenancePlan(bot) {
 
 function findStructureServiceProvisionPlan(bot) {
   if (!bot || bot.specialty !== "industry") return null;
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID);
   const corporationID = positiveID(character.corporationID || bot.corporationID);
   if (!corporationID || !isStructureManager(bot)) return null;
   const structureState = require("../structure/structureState");
@@ -1230,7 +1239,7 @@ function canCarryStructureServicePlan(bot, plan) {
 
 function findAccessibleManufacturingFacility(bot) {
   if (!bot || bot.specialty !== "industry") return null;
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID);
   const corporationID = positiveID(character.corporationID || bot.corporationID);
   if (!corporationID) return null;
   const session = require("./playerBotSpaceRuntime").getActorSession(bot);
@@ -1371,7 +1380,7 @@ function shouldRefreshJitaServiceOffer(purchase, quote, economy) {
 
 async function advanceStructureServiceProvision(operation, bot, kit) {
   if (!isStructureManager(bot)) return kit.block(operation, "blocked", "Persisted corporation authority no longer permits structure service provisioning.");
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID);
   const corporationID = positiveID(character.corporationID || bot.corporationID);
   const structureState = require("../structure/structureState");
   const structure = structureState.getStructureByID(positiveID(operation.structureID));
@@ -1921,7 +1930,7 @@ function getStructureCaretakerAssignment(corporationID) {
   const candidates = require("./playerBotRuntime").listBots()
     .filter((candidate) => candidate && candidate.status !== "paused" && candidate.autonomyPaused !== true)
     .filter((candidate) => {
-      const character = characterState.getCharacterRecord(candidate.characterID) || {};
+      const character = readCharacterRecord(candidate.characterID, characterState);
       return Number(character.corporationID || candidate.corporationID) === numericCorporationID;
     })
     .sort((left, right) => positiveID(left.characterID) - positiveID(right.characterID));
@@ -1950,7 +1959,7 @@ function getStructureCaretakerAssignment(corporationID) {
 
 function hasDelegatedStructureCaretakerAuthority(bot) {
   if (!bot || !positiveID(bot.characterID)) return false;
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID);
   const corporationID = positiveID(character.corporationID || bot.corporationID);
   if (!corporationID) return false;
   const assignment = getStructureCaretakerAssignment(corporationID);
@@ -1992,7 +2001,7 @@ function extendDeploymentRouteRisk(previous, systemID) {
 }
 
 function reachableNullSystems(bot, maxHops = MAX_DEPLOYMENT_ROUTE_HOPS) {
-  const fromSystemID = positiveID((require("../character/characterState").getCharacterRecord(bot.characterID) || {}).solarSystemID);
+  const fromSystemID = positiveID(readCharacterRecord(bot.characterID).solarSystemID);
   if (!fromSystemID) return [];
   // This BFS already proves reachability and supplies a path of at most
   // maxHops. Running the weighted Dijkstra route planner independently for
@@ -2027,7 +2036,7 @@ function reachableNullSystems(bot, maxHops = MAX_DEPLOYMENT_ROUTE_HOPS) {
 }
 
 function deploymentDestinationPriority(bot, candidate) {
-  const corporationID = positiveID((require("../character/characterState").getCharacterRecord(bot.characterID) || {}).corporationID || bot.corporationID);
+  const corporationID = positiveID(readCharacterRecord(bot.characterID).corporationID || bot.corporationID);
   const corporation = require("../corporation/corporationState").getCorporationRecord(corporationID) || {};
   const allianceID = positiveID(corporation.allianceID);
   const state = require("../sovereignty/sovState").getSystemState(candidate.systemID) || {};
@@ -2042,7 +2051,7 @@ function deploymentDestinationPriority(bot, candidate) {
 function findDeploymentObjective(bot, typeID) {
   const systems = reachableNullSystems(bot);
   const ownedStructures = readStructuresForPlanning().filter((structure) =>
-    Number(structure.ownerCorpID || structure.ownerID) === Number((require("../character/characterState").getCharacterRecord(bot.characterID) || {}).corporationID || bot.corporationID),
+    Number(structure.ownerCorpID || structure.ownerID) === Number(readCharacterRecord(bot.characterID).corporationID || bot.corporationID),
   );
   const candidates = systems
     .filter((candidate) => !ownedStructures.some((structure) => Number(structure.solarSystemID) === candidate.systemID && Number(structure.typeID) === Number(typeID)))
@@ -2177,7 +2186,7 @@ function start(bot, itemID, systemID = null, options = {}) {
   const inCargo = locationID === shipID && Number(item.flagID) === require("../inventory/itemStore").ITEM_FLAGS.CARGO_HOLD;
   const inHangar = Number(item.flagID) === require("../inventory/itemStore").ITEM_FLAGS.HANGAR;
   if (!inCargo && !inHangar) return { success: false, message: `Structure package ${item.itemID} must be in ${bot.characterName}'s active ship cargo or personal station hangar.` };
-  const sourceStationID = inHangar ? locationID : positiveID((require("../character/characterState").getCharacterRecord(bot.characterID) || {}).stationID);
+  const sourceStationID = inHangar ? locationID : positiveID(readCharacterRecord(bot.characterID).stationID);
   if (inHangar && !worldData.getStationByID(sourceStationID) && !worldData.getStructureByID(sourceStationID)) {
     return { success: false, message: `Structure package ${item.itemID} is not in a dockable station or structure hangar.` };
   }
@@ -2196,7 +2205,7 @@ function start(bot, itemID, systemID = null, options = {}) {
   }
   let objective = positiveID(systemID) ? reachableNullSystems(bot).find((candidate) => candidate.systemID === positiveID(systemID)) : findDeploymentObjective(bot, item.typeID);
   if (!objective) return { success: false, message: positiveID(systemID) ? `System ${systemID} is not a reachable claimable null-sec system within ${MAX_DEPLOYMENT_ROUTE_HOPS} jumps.` : "No reachable null-sec structure deployment system is available." };
-  const character = require("../character/characterState").getCharacterRecord(bot.characterID) || {};
+  const character = readCharacterRecord(bot.characterID);
   const corporationID = positiveID(character.corporationID || bot.corporationID);
   const corporationHasStructure = corporationID && !isMissingCorporationHeadquarters(bot);
   const headquarters = options.headquarters === true || !corporationHasStructure;

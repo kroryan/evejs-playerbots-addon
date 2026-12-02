@@ -218,7 +218,7 @@ function buildBuyOrdersPartition(db, dataVersion, botOwners) {
     rBucket.push(row);
     const trKey = `${tID}:${rID}`;
     let trBucket = byTypeRegion.get(trKey);
-    if (!trBucket) { trBucket = []; byTypeRegion.get(trKey, trBucket); }
+    if (!trBucket) { trBucket = []; byTypeRegion.set(trKey, trBucket); }
     trBucket.push(row);
   }
   return { db, dataVersion, ownerCount: botOwners.size, at: Date.now(), all, byType, byRegion, byTypeRegion, byOrderID };

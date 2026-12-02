@@ -123,8 +123,14 @@ function getHomeBase(corporationID) {
   return home;
 }
 
+function readCharacterRecord(characterID) {
+  const chars = deps.characters();
+  const reader = chars && (chars.peekCharacterRecord || chars.readSharedCharacterRecord || chars.getCharacterRecord);
+  return (typeof reader === "function" ? reader(characterID) : null) || {};
+}
+
 function corporationOf(bot) {
-  const character = deps.characters().getCharacterRecord(positive(bot && bot.characterID)) || {};
+  const character = readCharacterRecord(positive(bot && bot.characterID));
   return positive(character.corporationID || bot && bot.corporationID);
 }
 
@@ -155,7 +161,7 @@ function jumpsBetween(fromSystemID, toSystemID) {
 function distanceFromHome(bot) {
   const home = homeFor(bot);
   if (!home) return null;
-  const character = deps.characters().getCharacterRecord(positive(bot && bot.characterID)) || {};
+  const character = readCharacterRecord(positive(bot && bot.characterID));
   return { home, hops: jumpsBetween(character.solarSystemID, home.systemID), range: homeRangeJumps() };
 }
 
@@ -165,7 +171,7 @@ function chooseReturnHome(bot) {
   if (!bot || ROAMING_SPECIALTIES.has(String(bot.specialty || "").toLowerCase())) return null;
   const distance = distanceFromHome(bot);
   if (!distance || !Number.isFinite(distance.hops) || distance.hops <= distance.range) return null;
-  const character = deps.characters().getCharacterRecord(positive(bot.characterID)) || {};
+  const character = readCharacterRecord(positive(bot.characterID));
   if (!positive(character.stationID || character.structureID)) return null;
   if (positive(character.stationID || character.structureID) === distance.home.stationID) return null;
   return { kind: "relocate", stationID: distance.home.stationID, home: true, hops: distance.hops };
