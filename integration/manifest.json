@@ -226,15 +226,15 @@
     },
     "server/src/gameStore/index.js": {
       "baseSha256": "337c7361b0f94e36fdcf35d7d791107d3b63575c7ae3387da8c7ff519418de0d",
-      "sourceSha256": "399cca33d5c47452be847bb3e826cf3194c43c4249a5a6634d435877a2d86477",
-      "overlaySha256": "399cca33d5c47452be847bb3e826cf3194c43c4249a5a6634d435877a2d86477",
+      "sourceSha256": "74aa45f1f96e67992ef7b152d39d3310f7c8d697e367f54b041d5d7192f1dc13",
+      "overlaySha256": "74aa45f1f96e67992ef7b152d39d3310f7c8d697e367f54b041d5d7192f1dc13",
       "subsystem": "gamestore"
     },
     "server/src/gameStore/sqliteStore.js": {
       "baseSha256": "2434f293639a1ef6a663e7e13fb5dfe12f0c514154db415356a377c74ca768dd",
       "subsystem": "gamestore",
-      "sourceSha256": "b58df36a1c133d2ab570aaec7aee7a25c81b81b342e5188d7aa8d7a00a6de592",
-      "overlaySha256": "b58df36a1c133d2ab570aaec7aee7a25c81b81b342e5188d7aa8d7a00a6de592"
+      "sourceSha256": "7bb7dd65d86103d8ec8264bcbe8aa927a5689b293b33b51a6509284aedb6cea0",
+      "overlaySha256": "7bb7dd65d86103d8ec8264bcbe8aa927a5689b293b33b51a6509284aedb6cea0"
     },
     "server/src/gameStore/tableOwnership.js": {
       "baseSha256": "4786d8ca944dd3d3b7ed58604c15df72378e7cd1e22c40f801a25d1a49243f60",
@@ -370,8 +370,8 @@
     },
     "server/src/services/dungeon/dungeonRuntimeState.js": {
       "baseSha256": "a56e9e371f49831907f5a1be0eea625573caca3ea835f71a5f4f65f5827610f1",
-      "sourceSha256": "f521d4816af7368881902a6df7d4edd3c36215cd325757cbc4bc75f72980e091",
-      "overlaySha256": "f521d4816af7368881902a6df7d4edd3c36215cd325757cbc4bc75f72980e091",
+      "sourceSha256": "5b8b06e407ddd695c5c13d70b4027fbc3878a1c10c4c69b2a7743bdf01e11c8b",
+      "overlaySha256": "5b8b06e407ddd695c5c13d70b4027fbc3878a1c10c4c69b2a7743bdf01e11c8b",
       "subsystem": "dungeon"
     },
     "server/src/services/dungeon/dungeonUniverseRuntime.js": {
@@ -562,8 +562,8 @@
     },
     "server/src/services/playerbots/playerBotCombatProgressRuntime.js": {
       "baseSha256": null,
-      "sourceSha256": "6554ead39594e7821c760651e88b8eaeae19bf09755f07f3e6573e7713ee04f2",
-      "overlaySha256": "6554ead39594e7821c760651e88b8eaeae19bf09755f07f3e6573e7713ee04f2",
+      "sourceSha256": "da58e6d19881aaffb9cd4246055c104706c31c36ae8c63404dfe4a836667f7f0",
+      "overlaySha256": "da58e6d19881aaffb9cd4246055c104706c31c36ae8c63404dfe4a836667f7f0",
       "subsystem": "playerbots-core"
     },
     "server/src/services/playerbots/playerBotCombatRangeRuntime.js": {
@@ -1438,8 +1438,8 @@
     },
     "server/src/services/security/customsInspectionCaseStore.js": {
       "baseSha256": "9cd229e9a6663b62a60e399f3e69bee94d61be7322d4030084ea2d17e8391454",
-      "sourceSha256": "c5e002077c6bc12680e796808a8fd9f27bd59234f587869098c4a2a3bd06b4f9",
-      "overlaySha256": "c5e002077c6bc12680e796808a8fd9f27bd59234f587869098c4a2a3bd06b4f9",
+      "sourceSha256": "81853cd9822e6d198208648fc30adee4efd4c50bdd99d325b10b5871d7ecbb3b",
+      "overlaySha256": "81853cd9822e6d198208648fc30adee4efd4c50bdd99d325b10b5871d7ecbb3b",
       "subsystem": "platform"
     },
     "server/src/services/sovereignty/sovPlayerDeployment.js": {

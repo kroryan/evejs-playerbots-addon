@@ -12,28 +12,60 @@ const PROGRESS_PATH = "/_combatProgress";
 const MAX_RECORDED_SITES = 256;
 const repo = createTableRepository("service:playerbots", { strict: true });
 const pending = new Map();
+const removedIDs = new Set();
 let saveTimer;
 let shutdownRegistered = false;
 
-function readProgressMap() {
+function readProgressRecord(id) {
   repo.ensureTable(TABLE);
-  const result = repo.read(TABLE, PROGRESS_PATH);
-  return result.success && result.data && typeof result.data === "object" ? result.data : {};
+  const direct = repo.read(TABLE, `${PROGRESS_PATH}/${id}`);
+  if (direct && direct.success && direct.data && typeof direct.data === "object") {
+    return direct.data;
+  }
+  return null;
 }
 
 function getProgress(characterID) {
   const id = Math.trunc(Number(characterID) || 0);
-  return id > 0 ? pending.get(id) || readProgressMap()[String(id)] || { highestClearedTier: 0, clearedSites: [] } :
-    { highestClearedTier: 0, clearedSites: [] };
+  if (id <= 0) return { highestClearedTier: 0, clearedSites: [] };
+  if (pending.has(id)) return pending.get(id);
+  if (removedIDs.has(id)) return { highestClearedTier: 0, clearedSites: [] };
+  return readProgressRecord(id) || { highestClearedTier: 0, clearedSites: [] };
 }
 
-function saveProgress() {
+function flushNow() {
   clearTimeout(saveTimer); saveTimer = undefined;
-  if (!pending.size) return;
-  const merged = { ...readProgressMap(), ...Object.fromEntries(pending) };
-  const result = repo.write(TABLE, PROGRESS_PATH, merged);
-  if (result?.success !== true) throw Error(result?.errorMsg || "PLAYERBOT_COMBAT_PROGRESS_WRITE_FAILED");
-  pending.clear();
+  if (!pending.size && !removedIDs.size) return;
+  repo.ensureTable(TABLE);
+  for (const [botId, record] of [...pending.entries()]) {
+    const result = repo.write(TABLE, `${PROGRESS_PATH}/${botId}`, record);
+    if (result?.success !== true) throw Error(result?.errorMsg || "PLAYERBOT_COMBAT_PROGRESS_WRITE_FAILED");
+    pending.delete(botId);
+  }
+  for (const botId of [...removedIDs]) {
+    repo.remove(TABLE, `${PROGRESS_PATH}/${botId}`);
+    removedIDs.delete(botId);
+  }
+}
+
+const saveProgress = flushNow;
+
+function forgetPilot(characterID) {
+  const id = Math.trunc(Number(characterID) || 0);
+  if (id > 0) {
+    pending.delete(id);
+    removedIDs.delete(id);
+  }
+}
+
+function removeProgress(characterID) {
+  const id = Math.trunc(Number(characterID) || 0);
+  if (id <= 0) return false;
+  pending.delete(id);
+  removedIDs.delete(id);
+  repo.ensureTable(TABLE);
+  const res = repo.remove(TABLE, `${PROGRESS_PATH}/${id}`);
+  return Boolean(res && res.success !== false);
 }
 
 function scheduleProgressSave() {
@@ -78,9 +110,10 @@ function recordSiteClear(characterID, siteInstanceID, difficulty) {
     require("../../gameStore").registerShutdownHook("playerbots-combat-progress", saveProgress);
     shutdownRegistered = true;
   }
+  removedIDs.delete(id);
   pending.set(id, next);
   scheduleProgressSave();
   return { success: true, duplicate: false, progress: next };
 }
 
-module.exports = { getProgress, getNextSiteDifficulty, recordSiteClear };
+module.exports = { getProgress, getNextSiteDifficulty, recordSiteClear, flushNow, removeProgress, forgetPilot };

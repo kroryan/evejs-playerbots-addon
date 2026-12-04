@@ -11,10 +11,28 @@ test("combat progression is visible in memory and saves one snapshot per minute"
   let store = {}, timer, shutdown;
   const repo = {
     ensureTable() {},
-    read() { return { success: true, data: store }; },
-    write(_table, _path, value) {
-      writes.push(value);
-      store = value;
+    read(_table, key) {
+      if (typeof key === "string" && key.startsWith("/_combatProgress/")) {
+        const id = key.slice("/_combatProgress/".length);
+        return Object.prototype.hasOwnProperty.call(store, id)
+          ? { success: true, data: store[id] }
+          : { success: false, errorMsg: "ENTRY_NOT_FOUND" };
+      }
+      return { success: true, data: store };
+    },
+    write(_table, key, value) {
+      writes.push({ path: key, value });
+      if (typeof key === "string" && key.startsWith("/_combatProgress/")) {
+        store[key.slice("/_combatProgress/".length)] = value;
+      } else {
+        store = value;
+      }
+      return { success: true };
+    },
+    remove(_table, key) {
+      if (typeof key === "string" && key.startsWith("/_combatProgress/")) {
+        delete store[key.slice("/_combatProgress/".length)];
+      }
       return { success: true };
     },
   };

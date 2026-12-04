@@ -35,16 +35,40 @@ const repo = createTableRepository("service:dungeon", { strict: true });
 // cloneInstanceSharingHints).
 // Persisted rows are unchanged (same JSON text).
 const frozenIntern = require(path.join(__dirname, "../../common/frozenIntern"));
-const populationHintsIntern = frozenIntern.createFrozenIntern();
+const POPULATION_HINTS_INTERN_SYMBOL = Symbol.for("evejs.dungeon.populationHintsIntern.v1");
+const populationHintsIntern = globalThis[POPULATION_HINTS_INTERN_SYMBOL] ||
+  (globalThis[POPULATION_HINTS_INTERN_SYMBOL] = frozenIntern.createFrozenIntern());
+if (!populationHintsIntern.internedSet) {
+  populationHintsIntern.internedSet = new WeakSet();
+}
 const deepFreezeValue = frozenIntern.deepFreeze;
 
 // `spawnState` is a fresh normalized copy owned by the caller.
 function internSpawnStateHints(spawnState) {
   const hints = spawnState.populationHints;
   if (hints && typeof hints === "object") {
-    spawnState.populationHints = populationHintsIntern.intern(hints);
+    if (!populationHintsIntern.internedSet.has(hints)) {
+      const shared = populationHintsIntern.intern(hints);
+      if (Object.isFrozen(shared)) {
+        populationHintsIntern.internedSet.add(shared);
+      }
+      spawnState.populationHints = shared;
+    }
   }
   return spawnState;
+}
+
+function normalizeSpawnState(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return {};
+  }
+  const hints = value.populationHints;
+  if (hints && typeof hints === "object" && populationHintsIntern.internedSet.has(hints)) {
+    const copy = cloneValue({ ...value, populationHints: null });
+    copy.populationHints = hints;
+    return copy;
+  }
+  return internSpawnStateHints(cloneValue(value));
 }
 
 // Cold build, after the normalization diff: the gameStore cache still holds its
@@ -61,7 +85,11 @@ function shareInternedHintsWithStore(persistedState) {
     const hints = spawnState && spawnState.populationHints;
     if (!hints || typeof hints !== "object" || Object.isFrozen(hints) || Object.isFrozen(spawnState)) continue;
     const value = populationHintsIntern.lookup(hints);
-    if (value !== null) { spawnState.populationHints = value; shared += 1; }
+    if (value !== null) {
+      if (Object.isFrozen(value)) populationHintsIntern.internedSet.add(value);
+      spawnState.populationHints = value;
+      shared += 1;
+    }
   }
   return shared;
 }
@@ -444,7 +472,7 @@ function normalizeInstanceRecord(record = {}) {
     ...(objectiveSatisfiedReason ? { objectiveSatisfiedReason } : {}),
     hazardState: normalizeJsonObject(record.hazardState),
     environmentState: normalizeJsonObject(record.environmentState),
-    spawnState: internSpawnStateHints(normalizeJsonObject(record.spawnState)),
+    spawnState: normalizeSpawnState(record.spawnState),
     runtimeFlags: normalizeJsonObject(record.runtimeFlags),
     metadata: normalizeJsonObject(record.metadata),
   };
@@ -917,7 +945,7 @@ function applyPersistedDiff(nextState, options = {}, knownCurrentState = null, c
       writeResult = repo.write(
         DUNGEON_RUNTIME_TABLE,
         pathSuffix,
-        cloneValue(value),
+        cloneInstanceSharingHints(value),
         {
           force: options.force === true && (
             forceInstanceID <= 0 ||

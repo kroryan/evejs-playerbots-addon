@@ -152,7 +152,7 @@ const ROW_GROUPS = {
     "networkEditReceiptsByKey", "customsOperationReceipts",
   ],
   playerBounties: ["pools", "contributions", "hunterStats", "payoutsByID"],
-  playerBots: ["_taskRecords"],
+  playerBots: ["_taskRecords", "_combatProgress"],
   rafflesRuntime: ["reservations"],
   repairOperations: ["operationsByID"],
   savedFittings: ["owners"],
@@ -884,6 +884,11 @@ function init(targetPath, options = {}) {
     // from more than one process; 5 s was not always enough and the server
     // stopped with FLUSH_ERROR "database is locked". Wait up to 30 s by default.
     db.pragma(`busy_timeout = ${Math.max(5000, Math.trunc(Number(process.env.EVEJS_GAMESTORE_BUSY_TIMEOUT_MS) || 30000))}`);
+    if (process.env.EVEJS_SQLITE_TUNING_PRAGMAS !== "0") {
+      const cacheKb = resolveSqliteCacheSizeKb(readOnly, initialized);
+      db.pragma("temp_store = MEMORY");
+      db.pragma(`cache_size = -${cacheKb}`);
+    }
     if (readOnly) {
       db.pragma("query_only = ON");
       return db;
@@ -926,6 +931,82 @@ function init(targetPath, options = {}) {
     close();
     throw error;
   }
+}
+
+function resolveSqliteCacheSizeKb(readOnly, initialized = false) {
+  const explicit = Math.trunc(Number(process.env.EVEJS_SQLITE_CACHE_SIZE_KB) || 0);
+  if (explicit >= 1024) return explicit;
+  if (initialized) return 4096;
+  if (readOnly) return 16384;
+  const role = String(process.env.EVEJS_GAMESTORE_OWNER_ROLE || "").trim().toLowerCase();
+  if (role === "" || role === "world") return 65536;
+  return 16384;
+}
+
+const DEFAULT_WAL_PASSIVE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_WAL_TRUNCATE_BYTES = 64 * 1024 * 1024;
+
+function checkpointWal({
+  truncateAboveBytes = Number(process.env.EVEJS_SQLITE_WAL_TRUNCATE_BYTES) || DEFAULT_WAL_TRUNCATE_BYTES,
+  passiveAboveBytes = Number(process.env.EVEJS_SQLITE_WAL_PASSIVE_BYTES) || DEFAULT_WAL_PASSIVE_BYTES,
+} = {}) {
+  if (!db || dbReadOnly || !dbPath || db.inTransaction) {
+    return { checkpointed: false, mode: null, walBytes: 0 };
+  }
+  let walBytes = 0;
+  try {
+    const stat = fs.statSync(`${dbPath}-wal`);
+    walBytes = Number(stat && stat.size) || 0;
+  } catch (_) {
+    return { checkpointed: false, mode: null, walBytes: 0 };
+  }
+  const truncLimit = Math.max(
+    1,
+    Math.trunc(Number(truncateAboveBytes) || DEFAULT_WAL_TRUNCATE_BYTES),
+  );
+  const passiveLimit = Math.max(
+    1,
+    Math.trunc(Number(passiveAboveBytes) || DEFAULT_WAL_PASSIVE_BYTES),
+  );
+  if (walBytes >= truncLimit) {
+    let previousBusyTimeout = null;
+    try {
+      previousBusyTimeout = db.pragma("busy_timeout", { simple: true });
+    } catch (_) {
+      previousBusyTimeout = null;
+    }
+    const clampMs = Math.max(
+      100,
+      Math.min(
+        1000,
+        Number.isFinite(Number(previousBusyTimeout)) && Number(previousBusyTimeout) > 0
+          ? Number(previousBusyTimeout)
+          : 1000,
+      ),
+    );
+    const shouldClamp =
+      Number.isFinite(Number(previousBusyTimeout)) && Number(previousBusyTimeout) > clampMs;
+    try {
+      if (shouldClamp) {
+        db.pragma(`busy_timeout = ${clampMs}`);
+      }
+      const result = db.pragma("wal_checkpoint(TRUNCATE)");
+      return { checkpointed: true, mode: "TRUNCATE", walBytes, result };
+    } finally {
+      if (shouldClamp) {
+        try {
+          db.pragma(`busy_timeout = ${Math.trunc(Number(previousBusyTimeout))}`);
+        } catch (_) {
+          // Restoring busy_timeout is best effort after checkpoint completion.
+        }
+      }
+    }
+  }
+  if (walBytes >= passiveLimit) {
+    const result = db.pragma("wal_checkpoint(PASSIVE)");
+    return { checkpointed: true, mode: "PASSIVE", walBytes, result };
+  }
+  return { checkpointed: false, mode: null, walBytes };
 }
 
 function disableWalAutoCheckpoint() {
@@ -1937,11 +2018,35 @@ function acknowledgeRecoveredPersistenceOperations(operationIds, ownerFence) {
   return acknowledge.immediate();
 }
 
+const preparedStatementCache = new WeakMap();
+const verifiedTablesCache = new WeakMap();
+
+function isStatementCacheEnabled() {
+  return process.env.EVEJS_SQLITE_STMT_CACHE !== "0";
+}
+
+function prepareStatement(connection, sql) {
+  if (!connection || connection.open === false || !isStatementCacheEnabled()) {
+    return connection.prepare(sql);
+  }
+  let statements = preparedStatementCache.get(connection);
+  if (!statements) {
+    statements = new Map();
+    preparedStatementCache.set(connection, statements);
+  }
+  let statement = statements.get(sql);
+  if (!statement) {
+    statement = connection.prepare(sql);
+    statements.set(sql, statement);
+  }
+  return statement;
+}
+
 // Raw `[{ key, json }]` rows as stored — index.js uses these to build both the
 // in-memory cache (assembled) and its per-row flush baseline.
 function loadRows(table) {
   ensureSqlTable(table);
-  return requireDb().prepare(`SELECT key, json FROM "${table}"`).all();
+  return prepareStatement(requireDb(), `SELECT key, json FROM "${table}"`).all();
 }
 
 // Passive readers must not manufacture an empty table or run migration DDL.
@@ -1951,11 +2056,16 @@ function existingTableConnection(table) {
   const normalizedTable = normalizePersistenceTable(table);
   const connection = requireDb();
   const storageType = sharedSchema && TYPED_TABLES.has(normalizedTable) ? "view" : "table";
-  const exists = connection
-    .prepare(
-      "SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?",
-    )
-    .get(storageType, normalizedTable);
+  const cacheEnabled = connection && connection.open !== false && isStatementCacheEnabled();
+  const cacheKey = `${storageType}:${normalizedTable}`;
+  let verifiedSet = cacheEnabled ? verifiedTablesCache.get(connection) : null;
+  if (verifiedSet && verifiedSet.has(cacheKey)) {
+    return connection;
+  }
+  const exists = prepareStatement(
+    connection,
+    "SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?",
+  ).get(storageType, normalizedTable);
   if (!exists) {
     const error = new Error(
       `SQLite table does not exist: ${normalizedTable}`,
@@ -1965,14 +2075,22 @@ function existingTableConnection(table) {
     error.dbPath = dbPath;
     throw error;
   }
+  if (cacheEnabled) {
+    if (!verifiedSet) {
+      verifiedSet = new Set();
+      verifiedTablesCache.set(connection, verifiedSet);
+    }
+    verifiedSet.add(cacheKey);
+  }
   return connection;
 }
 
 function loadExistingRows(table) {
   const normalizedTable = normalizePersistenceTable(table);
-  return existingTableConnection(normalizedTable)
-    .prepare(`SELECT key, json FROM "${normalizedTable}"`)
-    .all();
+  return prepareStatement(
+    existingTableConnection(normalizedTable),
+    `SELECT key, json FROM "${normalizedTable}"`,
+  ).all();
 }
 
 /**
@@ -2019,20 +2137,21 @@ function loadExistingTablePath(table, segments = []) {
   const [first, second] = segments;
   if (sharedSchema && normalizedTable === "characters" && segments.length === 2 &&
       second === "standingOperationReceipts") {
-    const row = connection.prepare(`SELECT record.character_standing_receipts_kind AS kind,
+    const row = prepareStatement(connection, `SELECT record.character_standing_receipts_kind AS kind,
       (SELECT json_group_object(receipt.member_key, json(receipt.json) ORDER BY receipt.member_order)
         FROM character_standing_receipts_legacy_rows AS receipt WHERE receipt.parent_id = record.row_id) AS receipts
       FROM character_records AS record WHERE record.legacy_key = ?`).get(first);
     if (row?.kind === 'object') return { exists: true, value: JSON.parse(row.receipts) };
   }
   const groups = rowGroupsFor(normalizedTable) || [];
-  const readRow = (key) => connection.prepare(`SELECT json FROM "${normalizedTable}" WHERE key = ?`).get(key);
+  const readRow = (key) => prepareStatement(connection, `SELECT json FROM "${normalizedTable}" WHERE key = ?`).get(key);
   if (groups.includes(first)) {
     if (segments.length === 1) {
       const rows = {};
       const prefix = `${first}${ROW_KEY_SEP}`;
       const order = sharedSchema && TYPED_TABLES.has(normalizedTable) ? "key" : "rowid";
-      for (const row of connection.prepare(
+      for (const row of prepareStatement(
+        connection,
         `SELECT key, json FROM "${normalizedTable}" WHERE key = ? OR (key >= ? AND key < ?) ORDER BY ${order}`,
       ).all(first, prefix, `${first} `)) rows[row.key] = JSON.parse(row.json);
       return selectPath(assembleFromRows(normalizedTable, rows), segments);
@@ -2040,7 +2159,42 @@ function loadExistingTablePath(table, segments = []) {
     // Legacy conversion may commit between independent reads. Observe the
     // override and legacy container in one SQLite statement/snapshot.
     const entityKey = `${first}${ROW_KEY_SEP}${second}`;
-    const rows = connection.prepare(`SELECT key, json FROM "${normalizedTable}" WHERE key IN (?, ?)`).all(entityKey, first);
+    if (sharedSchema && normalizedTable === "dungeonRuntimeState" && first === "instancesByID") {
+      return connection.transaction(() => {
+        const directRow = prepareStatement(
+          connection,
+          "SELECT COALESCE(json -> '$.legacyScalar', json) AS json FROM dungeon_instances_legacy_rows WHERE legacy_key = ?",
+        ).get(entityKey);
+        if (directRow) return selectPath(JSON.parse(directRow.json), segments.slice(2));
+        const legacyRow = prepareStatement(
+          connection,
+          "SELECT json FROM dungeon_instances_collection_legacy_rows WHERE legacy_key = ?",
+        ).get(first);
+        const legacyVal = legacyRow ? JSON.parse(legacyRow.json) : null;
+        const legacyGroup = legacyVal && typeof legacyVal === "object" && !Array.isArray(legacyVal) ? legacyVal : {};
+        return selectPath(legacyGroup, segments.slice(1));
+      }).deferred();
+    }
+    if (sharedSchema && TYPED_TABLES.has(normalizedTable)) {
+      return connection.transaction(() => {
+        const row = prepareStatement(
+          connection,
+          `SELECT json FROM "${normalizedTable}" WHERE key = ?`,
+        ).get(entityKey);
+        if (row) return selectPath(JSON.parse(row.json), segments.slice(2));
+        const legacy = prepareStatement(
+          connection,
+          `SELECT json FROM "${normalizedTable}" WHERE key = ?`,
+        ).get(first);
+        const value = legacy ? JSON.parse(legacy.json) : null;
+        const group = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+        return selectPath(group, segments.slice(1));
+      }).deferred();
+    }
+    const rows = prepareStatement(
+      connection,
+      `SELECT key, json FROM "${normalizedTable}" WHERE key IN (?, ?)`,
+    ).all(entityKey, first);
     const row = rows.find((entry) => entry.key === entityKey);
     if (row) return selectPath(JSON.parse(row.json), segments.slice(2));
     const legacy = rows.find((entry) => entry.key === first);
@@ -2145,6 +2299,8 @@ function isReadOnly() {
 
 function close() {
   if (db) {
+    preparedStatementCache.delete(db);
+    verifiedTablesCache.delete(db);
     db.close();
   }
   db = null;
@@ -2160,6 +2316,7 @@ function close() {
 module.exports = {
   init,
   disableWalAutoCheckpoint,
+  checkpointWal,
   onRejectedRows,
   reportRejectedRows,
   ensureSqlTable,

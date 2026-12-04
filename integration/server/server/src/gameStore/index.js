@@ -1321,6 +1321,92 @@ function readLegacyJsonSeed(table) {
   return null;
 }
 
+const POPULATION_HINTS_INTERN_SYMBOL = Symbol.for("evejs.dungeon.populationHintsIntern.v1");
+let tableOwnershipModule;
+
+function getSharedPopulationHintsIntern() {
+  let interner = globalThis[POPULATION_HINTS_INTERN_SYMBOL];
+  if (!interner) {
+    try {
+      interner = require("../common/frozenIntern").createFrozenIntern();
+      globalThis[POPULATION_HINTS_INTERN_SYMBOL] = interner;
+    } catch (_) {
+      return null;
+    }
+  }
+  if (!interner.internedSet) {
+    interner.internedSet = new WeakSet();
+  }
+  return interner;
+}
+
+function internDungeonRowHints(value) {
+  if (!value || typeof value !== "object") {
+    return value;
+  }
+  const spawnState = value.spawnState;
+  const hints = spawnState && spawnState.populationHints;
+  if (hints && typeof hints === "object") {
+    const interner = getSharedPopulationHintsIntern();
+    if (interner && !interner.internedSet.has(hints)) {
+      const shared = interner.intern(hints);
+      if (Object.isFrozen(shared)) {
+        interner.internedSet.add(shared);
+      }
+      spawnState.populationHints = shared;
+    }
+  }
+  return value;
+}
+
+function shouldDeferStaticPreload(table) {
+  if (
+    process.env.EVEJS_GAMESTORE_PRELOAD_STATIC === "1" ||
+    isSqliteTable(table)
+  ) {
+    return false;
+  }
+  try {
+    if (tableOwnershipModule === undefined) {
+      tableOwnershipModule = require("./tableOwnership");
+    }
+    if (!tableOwnershipModule) {
+      return false;
+    }
+    if (typeof tableOwnershipModule.isStaticTable === "function") {
+      return tableOwnershipModule.isStaticTable(table) === true;
+    }
+    if (typeof tableOwnershipModule.getTableOwnership === "function") {
+      const ownership = tableOwnershipModule.getTableOwnership(table);
+      return Boolean(ownership && ownership.tier === "static");
+    }
+    return false;
+  } catch (_) {
+    tableOwnershipModule = null;
+    return false;
+  }
+}
+
+function shouldUseDigestBaseline() {
+  return process.env.EVEJS_GAMESTORE_DIGEST_BASELINES !== "0";
+}
+
+function encodeBaselineDigest(canonicalJson) {
+  const digest = typeof crypto.hash === "function"
+    ? crypto.hash("sha256", canonicalJson, "base64url")
+    : crypto.createHash("sha256").update(canonicalJson).digest("base64url");
+  return `\u0000${canonicalJson.length.toString(36)}:${digest}`;
+}
+
+function createFlushBaseline() {
+  const baseline = new Map();
+  if (shouldUseDigestBaseline()) {
+    baseline.isDigestBaseline = true;
+    baseline.pendingDigests = new Map();
+  }
+  return baseline;
+}
+
 function loadSqliteTable(table) {
   ensureSqliteReady();
   const maySeed = OWNS_PERSISTENCE &&
@@ -1341,15 +1427,13 @@ function loadSqliteTable(table) {
   // flushSqliteTable diffs — including per-entity rows for wrapper tables.
   const rawRows = sqliteStore.loadExistingRows(table);
   const parsedRows = {};
-  const baseline = new Map();
+  const baseline = createFlushBaseline();
+  const useDigestBaseline = baseline.isDigestBaseline === true;
   const rowGroups = sqliteStore.rowGroupsFor(table);
-  // A row's flush baseline is SQLite's own text instead of a second
-  // JSON.stringify of the value just parsed from it (that second pass is about
-  // a quarter of the load CPU, for the whole store at every boot). Raw text
-  // differs from the normalized form only when a row was not written by
-  // JSON.stringify, so matchesFlushBaseline normalizes a loaded row on its
-  // first mismatch and compares exactly what the eager baseline held (see
-  // canonicalLoadedBaseline).
+  // When digest baselines are disabled, keep SQLite's raw text and normalize on
+  // first mismatch (see canonicalLoadedBaseline). When digest baselines are
+  // enabled, store only a compact SHA-256 digest of the canonical JSON so large
+  // tables do not retain a second full copy of every serialized row in V8 heap.
   const rawKeys = new Set();
   let bytes = 0;
   for (const { key, json } of rawRows) {
@@ -1365,6 +1449,18 @@ function loadSqliteTable(table) {
     ) {
       fullDirty.add(table);
     }
+    if (useDigestBaseline) {
+      const canonical = JSON.stringify(value);
+      bytes += typeof json === "string" ? json.length : canonical.length;
+      baseline.set(key, encodeBaselineDigest(canonical));
+      if (table === "dungeonRuntimeState") {
+        internDungeonRowHints(value);
+      }
+      continue;
+    }
+    if (table === "dungeonRuntimeState") {
+      internDungeonRowHints(value);
+    }
     if (typeof json === "string") {
       baseline.set(key, json); // normalized on first mismatch (canonicalLoadedBaseline)
       rawKeys.add(key);
@@ -1377,7 +1473,7 @@ function loadSqliteTable(table) {
   }
   // Scoped to this baseline object: a reload or a recovery rebuild publishes a
   // new, eagerly normalized baseline without it.
-  if (rawKeys.size > 0) baseline.rawLoadedKeys = rawKeys;
+  if (!useDigestBaseline && rawKeys.size > 0) baseline.rawLoadedKeys = rawKeys;
   cache[table] = sqliteStore.assembleFromRows(table, parsedRows);
   flushBaselines[table] = baseline;
   return bytes;
@@ -1486,12 +1582,20 @@ function preloadAll() {
       throw passiveJsonReadError(missingJson, "missing");
     }
   }
-  const tables = tableDirectories.filter((table) =>
-    fs.existsSync(dataFilePath(table)) &&
-    (
-      !isSqliteTable(table) ||
-      persistenceRoles.roleMayMutateTable(PROCESS_ROLE, table)
-    ));
+  let deferredStaticCount = 0;
+  const tables = tableDirectories.filter((table) => {
+    if (!fs.existsSync(dataFilePath(table))) {
+      return false;
+    }
+    if (isSqliteTable(table)) {
+      return persistenceRoles.roleMayMutateTable(PROCESS_ROLE, table);
+    }
+    if (shouldDeferStaticPreload(table)) {
+      deferredStaticCount += 1;
+      return false;
+    }
+    return true;
+  });
 
   // SQLite-backed tables may not have a data.json directory. Automatically
   // preload only this process's owned tables; foreign durable state remains
@@ -1547,7 +1651,8 @@ function preloadAll() {
   dbLog(
     `${pc.green("cache ready")} — ${tables.length} tables, ` +
     `${totalMB} MB loaded in ${pc.bold(totalElapsed + "ms")}` +
-    (reused.length ? `; ${reused.length} already loaded table(s) kept` : ""),
+    (reused.length ? `; ${reused.length} already loaded table(s) kept` : "") +
+    (deferredStaticCount > 0 ? `; ${deferredStaticCount} static reference table(s) deferred to on-demand load` : ""),
   );
   preloaded = true;
 }
@@ -1557,16 +1662,28 @@ function preloadAll() {
 function advanceFlushBaseline(table, upserts = [], deletes = []) {
   let baseline = flushBaselines[table];
   if (!baseline) {
-    baseline = new Map();
+    baseline = createFlushBaseline();
     flushBaselines[table] = baseline;
   }
+  const useDigestBaseline = baseline.isDigestBaseline === true;
+  const pendingDigests = useDigestBaseline ? baseline.pendingDigests : null;
   const rawKeys = baseline.rawLoadedKeys; // acknowledged rows are normalized
   for (const [rowKey, serialized] of upserts) {
-    baseline.set(rowKey, serialized);
+    if (useDigestBaseline) {
+      const cached = pendingDigests && pendingDigests.get(rowKey);
+      const digest = cached && cached.serialized === serialized
+        ? cached.digest
+        : encodeBaselineDigest(serialized);
+      if (pendingDigests) pendingDigests.delete(rowKey);
+      baseline.set(rowKey, digest);
+    } else {
+      baseline.set(rowKey, serialized);
+    }
     if (rawKeys !== undefined) rawKeys.delete(rowKey);
   }
   for (const rowKey of deletes) {
     baseline.delete(rowKey);
+    if (pendingDigests) pendingDigests.delete(rowKey);
     if (rawKeys !== undefined) rawKeys.delete(rowKey);
   }
   if (rawKeys !== undefined && rawKeys.size === 0) baseline.rawLoadedKeys = undefined;
@@ -1590,15 +1707,30 @@ function canonicalLoadedBaseline(baseline, rowKey) {
 }
 
 function matchesFlushBaseline(baseline, rowKey, serialized) {
+  if (baseline.isDigestBaseline === true) {
+    const digest = encodeBaselineDigest(serialized);
+    if (baseline.get(rowKey) === digest) {
+      return true;
+    }
+    let pending = baseline.pendingDigests;
+    if (!pending) {
+      pending = new Map();
+      baseline.pendingDigests = pending;
+    }
+    pending.set(rowKey, { serialized, digest });
+    return false;
+  }
   return baseline.get(rowKey) === serialized ||
     (baseline.rawLoadedKeys !== undefined && canonicalLoadedBaseline(baseline, rowKey) === serialized);
 }
 
 function rebuildFlushBaselineFromDisk(table) {
   ensureSqliteReady();
-  const baseline = new Map();
+  const baseline = createFlushBaseline();
+  const useDigestBaseline = baseline.isDigestBaseline === true;
   for (const { key, json } of sqliteStore.loadRows(table)) {
-    baseline.set(key, JSON.stringify(JSON.parse(json)));
+    const canonical = JSON.stringify(JSON.parse(json));
+    baseline.set(key, useDigestBaseline ? encodeBaselineDigest(canonical) : canonical);
   }
   flushBaselines[table] = baseline;
 }
@@ -1734,8 +1866,10 @@ function flushSqliteTableNow(table, options = {}) {
   }
   let baseline = flushBaselines[table];
   if (!baseline) {
-    baseline = new Map();
+    baseline = createFlushBaseline();
     flushBaselines[table] = baseline;
+  } else if (baseline.pendingDigests && baseline.pendingDigests.size > 0) {
+    baseline.pendingDigests.clear();
   }
 
   const trackedKeys = dirtyRowKeys[table];
@@ -2369,8 +2503,28 @@ function refuseSaveCall(name) {
 // of refused (a refusal threw out of bot steps and left them holding). Warned once per table.
 const deferredSaveCallsWarned = new Set();
 function deferSaveCall(name, tables) {
-  const list = (Array.isArray(tables) ? tables : [tables]).map(String);
+  const list = (Array.isArray(tables) ? tables : [tables]).filter(Boolean).map(String);
+  if (typeof persistenceRoles !== "undefined" && typeof persistenceRoles.assertRoleMayMutateTable === "function") {
+    for (const table of list) {
+      persistenceRoles.assertRoleMayMutateTable(PROCESS_ROLE, table, "flush");
+    }
+  }
+  if (typeof assertPersistenceOwnerHealthy === "function") {
+    assertPersistenceOwnerHealthy();
+  }
   for (const table of list) {
+    if (typeof tableFlushHolds !== "undefined" && tableFlushHolds.has(table)) {
+      return { success: false, errorMsg: "TABLE_FLUSH_HELD", flushed: false };
+    }
+    if (typeof ensureCached === "function" && !ensureCached(table)) {
+      log.warn(`[DATABASE] database table: '${table}' not found!`);
+      return { success: false, errorMsg: "TABLE_NOT_FOUND" };
+    }
+  }
+  for (const table of list) {
+    if (typeof dirty !== "undefined" && dirty.has(table) && typeof scheduleFlush === "function") {
+      scheduleFlush(table);
+    }
     const key = `${name}:${table}`;
     if (deferredSaveCallsWarned.has(key)) continue;
     deferredSaveCallsWarned.add(key);
@@ -2446,7 +2600,169 @@ function flushTableSyncNow(table, options = {}) {
     }
     return { success: true, errorMsg: null, flushed: true };
   } catch (err) {
+    if (flushBaselines[table] && flushBaselines[table].pendingDigests && !inFlightFlushes.has(table)) {
+      flushBaselines[table].pendingDigests.clear();
+    }
     dbErr(`sync flush FAILED for ${table}: ${err.message}`);
+    dirty.add(table);
+    if (options.retryOnFailure === true) scheduleFlushRetry(table);
+    return durableFlushFailure(options, err);
+  }
+}
+
+function flushRowsSync(table, rowKeys = [], options = {}) {
+  if (productionOwner) {
+    return deferSaveCall("flushRowsSync", table);
+  }
+  return syncSaveStats.measure("flushRowsSync", table, flushRowsSync, () =>
+    flushRowsSyncNow(table, rowKeys, options),
+  );
+}
+
+function flushRowsSyncNow(table, rowKeys = [], options = {}) {
+  persistenceRoles.assertRoleMayMutateTable(PROCESS_ROLE, table, "flush");
+  assertPersistenceOwnerHealthy();
+  if (tableFlushHolds.has(table)) {
+    return { success: false, errorMsg: "TABLE_FLUSH_HELD", flushed: false };
+  }
+  if (!ensureCached(table)) {
+    log.warn(`[DATABASE] database table: '${table}' not found!`);
+    return { success: false, errorMsg: "TABLE_NOT_FOUND" };
+  }
+
+  if (
+    process.env.EVEJS_GAMESTORE_ROW_SCOPED_FLUSH === "0" ||
+    !isSqliteTable(table) ||
+    !DIRTY_ROWS_TRACKING ||
+    fullDirty.has(table) ||
+    inFlightFlushes.has(table) ||
+    !Array.isArray(rowKeys) ||
+    rowKeys.length === 0
+  ) {
+    return flushTableSyncNow(table, options);
+  }
+
+  try {
+    ensureSqliteReady();
+    if (fullDirty.has(table) || inFlightFlushes.has(table)) {
+      return flushTableSyncNow(table, options);
+    }
+    const trackedKeys = dirtyRowKeys[table];
+    if (!dirty.has(table) || !trackedKeys || trackedKeys.size === 0) {
+      return { success: true, errorMsg: null, flushed: false };
+    }
+
+    const targetKeys = new Set();
+    const groups = sqliteStore.rowGroupsFor(table);
+    for (const rawKey of rowKeys) {
+      const normalizedKey =
+        typeof rawKey === "string"
+          ? rawKey
+          : typeof rawKey === "number" && Number.isFinite(rawKey)
+            ? String(rawKey)
+            : "";
+      if (!normalizedKey) continue;
+      targetKeys.add(normalizedKey);
+      const sepIdx = normalizedKey.indexOf(sqliteStore.ROW_KEY_SEP);
+      if (sepIdx > 0) {
+        const groupPrefix = normalizedKey.slice(0, sepIdx);
+        if (groups && groups.includes(groupPrefix) && trackedKeys.has(groupPrefix)) {
+          targetKeys.add(groupPrefix);
+        }
+      }
+    }
+
+    if (targetKeys.size === 0) {
+      return flushTableSyncNow(table, options);
+    }
+
+    const dirtyTargetKeys = [...targetKeys].filter((key) => trackedKeys.has(key));
+    if (dirtyTargetKeys.length === 0) {
+      return { success: true, errorMsg: null, flushed: false };
+    }
+
+    const transientRows = indexTransientRows(table);
+    if (transientRows === null) {
+      return flushTableSyncNow(table, options);
+    }
+
+    let baseline = flushBaselines[table];
+    if (!baseline) {
+      baseline = createFlushBaseline();
+      flushBaselines[table] = baseline;
+    } else if (baseline.pendingDigests && baseline.pendingDigests.size > 0 && !inFlightFlushes.has(table)) {
+      baseline.pendingDigests.clear();
+    }
+
+    const upserts = [];
+    const deletes = [];
+    for (const rowKey of dirtyTargetKeys) {
+      const value = flushRowValue(table, rowKey, transientRows);
+      if (value === undefined) {
+        if (baseline.has(rowKey)) {
+          deletes.push(rowKey);
+        }
+        continue;
+      }
+      const serialized = JSON.stringify(value);
+      if (!matchesFlushBaseline(baseline, rowKey, serialized)) {
+        upserts.push([rowKey, serialized]);
+      }
+    }
+
+    const touchedRows = upserts.length + deletes.length;
+    if (touchedRows > 0) {
+      if (deferredReceipts.has(table)) {
+        sqliteStore.acknowledgeDeferredOperation(
+          table,
+          deferredReceipts.get(table),
+          requirePersistenceOwnerFence(),
+        );
+        deferredReceipts.delete(table);
+      }
+      sqliteStore.applyChanges(
+        table,
+        upserts,
+        deletes,
+        requirePersistenceOwnerFence(),
+      );
+      advanceFlushBaseline(table, upserts, deletes);
+      flushStats.partial += 1;
+      syncSaveStats.addRows(touchedRows);
+    }
+
+    for (const key of dirtyTargetKeys) {
+      trackedKeys.delete(key);
+    }
+
+    if (trackedKeys.size === 0) {
+      delete dirtyRowKeys[table];
+      dirty.delete(table);
+      delete flushDeadlines[table];
+      if (flushTimers[table]) {
+        clearTimeout(flushTimers[table]);
+        delete flushTimers[table];
+      }
+    } else if (!flushTimers[table] && !tableFlushHolds.has(table)) {
+      scheduleFlush(table);
+    }
+
+    if (options.log === true && touchedRows > 0) {
+      dbLog(`  ${pc.cyan(table)} ${pc.green("flushed")} (${touchedRows} row(s))`);
+    }
+    return {
+      success: true,
+      errorMsg: null,
+      flushed: touchedRows > 0,
+    };
+  } catch (err) {
+    if (flushBaselines[table] && flushBaselines[table].pendingDigests && !inFlightFlushes.has(table)) {
+      flushBaselines[table].pendingDigests.clear();
+    }
+    if (err && /^SQLITE_(CONSTRAINT|MISMATCH)/.test(String(err.code || ""))) {
+      return flushTableSyncNow(table, options);
+    }
+    dbErr(`sync row flush FAILED for ${table}: ${err.message}`);
     dirty.add(table);
     if (options.retryOnFailure === true) scheduleFlushRetry(table);
     return durableFlushFailure(options, err);
@@ -3083,6 +3399,7 @@ module.exports = {
   flushDurable,
   flushTableDurable,
   flushTableSync,
+  flushRowsSync,
   flushTablesSync,
   flushAllSync,
   acquirePersistenceOwnerLease,
@@ -3109,6 +3426,10 @@ module.exports = {
   _flushStatsForTests: flushStats,
   _dirtyRowTrackingEnabled: DIRTY_ROWS_TRACKING,
   _isTableDirtyForTests: (table) => dirty.has(table),
+  _dirtyRowKeysForTests: (table) => dirtyRowKeys[table],
+  _cacheForTests: cache,
+  _flushBaselinesForTests: flushBaselines,
+  _inFlightFlushesForTests: inFlightFlushes,
   _processRole: PROCESS_ROLE,
   _persistenceOwnerInstance: PERSISTENCE_OWNER_INSTANCE,
   _persistenceOwnerAcquireWaitMs: PERSISTENCE_OWNER_ACQUIRE_WAIT_MS,
