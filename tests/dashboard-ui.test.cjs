@@ -37,7 +37,7 @@ test("the dashboard server serves every script, and the shell finds every elemen
   for (const name of ["app.js", "rail.js", "palette.js", "drawer.js"]) {
     for (const match of read(`js/${name}`).matchAll(/\$\("([a-z-]+)"\)/g)) {
       const id = match[1];
-      const dynamic = /^(act|corp|hist|names|reset|seed|settings|guide|palette|live)-/.test(id) || id === "palette-input";
+      const dynamic = /^(act|corp|hist|market|names|reset|seed|settings|guide|palette|live)-/.test(id) || id === "palette-input";
       if (!dynamic) assert.match(html, new RegExp(`id="${id}"`), `${name} looks up #${id}`);
     }
   }

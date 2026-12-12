@@ -477,6 +477,44 @@ function createDashboardServer(options = {}) {
       }
       return proxyMutation(response, "/v1/dashboard/corporation-priorities", "POST", await readJsonBody(request));
     }
+    if (url.pathname === "/api/market" || url.pathname === "/api/market-commodity"
+      || url.pathname === "/api/market-commodities" || url.pathname === "/api/market-overview") {
+      if (request.method !== "GET") {
+        send(response, 405, "text/plain; charset=utf-8", "Method not allowed.", { allow: "GET" });
+        return;
+      }
+      const query = new URLSearchParams();
+      const isBrowser = url.pathname === "/api/market-commodities";
+      const isOverview = url.pathname === "/api/market-overview";
+      if (url.pathname === "/api/market") {
+        const view = String(url.searchParams.get("view") || "").trim().toLowerCase();
+        if (view === "sell" || view === "trades") query.set("view", view);
+        else if (view) query.set("view", "buy");
+      }
+      if (url.pathname === "/api/market" || isBrowser) {
+        const offset = positiveInteger(url.searchParams.get("offset"), 0, 10_000_000);
+        const limit = positiveInteger(url.searchParams.get("limit"), 30, 100) || 30;
+        query.set("offset", String(offset));
+        query.set("limit", String(limit));
+      }
+      if (isOverview) query.set("limit", String(positiveInteger(url.searchParams.get("limit"), 10, 100) || 10));
+      const keys = isBrowser ? ["search", "category", "noOrders", "orders"] : isOverview ? [] : ["search", "station", "corporation", "item"];
+      for (const key of keys) {
+        const value = String(url.searchParams.get(key) || "").trim().slice(0, 80);
+        if (value) query.set(key, value);
+      }
+      if (!isBrowser && !isOverview) {
+        const typeID = String(url.searchParams.get("typeID") || "").replace(/[^0-9]/g, "").slice(0, 16);
+        if (typeID) query.set("typeID", typeID);
+      }
+      const upstream = {
+        "/api/market": "/v1/dashboard/market",
+        "/api/market-commodity": "/v1/dashboard/market-commodity",
+        "/api/market-commodities": "/v1/dashboard/market-commodities",
+        "/api/market-overview": "/v1/dashboard/market-overview",
+      }[url.pathname];
+      return proxyApi(response, upstream, query.toString() ? `?${query}` : "");
+    }
     if (url.pathname === "/api/operations") {
       if (request.method !== "GET") {
         send(response, 405, "text/plain; charset=utf-8", "Method not allowed.", { allow: "GET" });

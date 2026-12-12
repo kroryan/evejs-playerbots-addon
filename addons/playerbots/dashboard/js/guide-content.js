@@ -46,6 +46,7 @@ export const PAGE_TOPICS = {
   reputation: "reputation",
   history: "history",
   world: "world",
+  market: "economy",
   killmails: "world",
   performance: "performance",
   processes: "performance",

@@ -350,6 +350,59 @@ function createPlayerBotAddonApiRuntime(options = {}) {
       sendJson(response, 200, { ...economy, gangs, capitals });
       return;
     }
+    // Read-only market board: bot orders, wallet trades and one commodity.
+    if (request.method === "GET" && url.pathname === "/v1/dashboard/market") {
+      const startedAt = performance.now();
+      const payload = require("./playerBotMarketDashboardRuntime").getMarketPage({
+        view: url.searchParams.get("view"),
+        search: url.searchParams.get("search"),
+        station: url.searchParams.get("station"),
+        corporation: url.searchParams.get("corporation"),
+        item: url.searchParams.get("item"),
+        typeID: url.searchParams.get("typeID"),
+        offset: url.searchParams.get("offset"),
+        limit: url.searchParams.get("limit"),
+      });
+      telemetry.recordWork("dashboard.market", performance.now() - startedAt);
+      sendJson(response, 200, payload);
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/v1/dashboard/market-commodity") {
+      const startedAt = performance.now();
+      const payload = require("./playerBotMarketDashboardRuntime").getCommodityDetail({
+        typeID: url.searchParams.get("typeID"),
+        item: url.searchParams.get("item"),
+        station: url.searchParams.get("station"),
+        corporation: url.searchParams.get("corporation"),
+      });
+      telemetry.recordWork("dashboard.market-commodity", performance.now() - startedAt);
+      if (!payload) sendJson(response, 400, { error: "MARKET_COMMODITY_REQUIRED" });
+      else sendJson(response, 200, payload);
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/v1/dashboard/market-commodities") {
+      const startedAt = performance.now();
+      const payload = require("./playerBotMarketDashboardRuntime").getCommodityBrowser({
+        search: url.searchParams.get("search"),
+        category: url.searchParams.get("category"),
+        noOrders: url.searchParams.get("noOrders"),
+        orders: url.searchParams.get("orders"),
+        offset: url.searchParams.get("offset"),
+        limit: url.searchParams.get("limit"),
+      });
+      telemetry.recordWork("dashboard.market-commodities", performance.now() - startedAt);
+      sendJson(response, 200, payload);
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/v1/dashboard/market-overview") {
+      const startedAt = performance.now();
+      const payload = require("./playerBotMarketDashboardRuntime").getMarketOverview({
+        limit: url.searchParams.get("limit"),
+      });
+      telemetry.recordWork("dashboard.market-overview", performance.now() - startedAt);
+      sendJson(response, 200, payload);
+      return;
+    }
     // The last 24 hours, one sample a minute (playerBotHistoryRuntime).
     if (request.method === "GET" && url.pathname === "/v1/dashboard/history") {
       sendJson(response, 200, require("./playerBotHistoryRuntime").history(url.searchParams.get("since")));
