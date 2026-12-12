@@ -56,6 +56,7 @@ const CORP_BUDGET_SHARE = 0.3;
 const JOBS_PER_OPERATION = 6;
 const STEP_MS = 5_000;
 const WAIT_MS = 60_000;
+const MATERIAL_RETRY_MS = 10 * 60_000; // as delivery retries
 const PRICE_CACHE_MS = 15 * 60_000;
 const TARGET_ME = 10;
 const RESEARCH_LEVELS_PER_JOB = 5;
@@ -912,10 +913,129 @@ function characterMeetsJobSkills(characterID, job) {
   return { ok: missing.length === 0, missing };
 }
 
+// Counts of open jobs by product, and whether a candidate's materials are
+// all made by nobody else open: the readiness claimJob applies before
+// blueprint claiming, shared so "first eligible science job" means the same
+// thing at claim time and in prepareBlueprint.
+function openProductCounts(jobs) {
+  const products = new Map();
+  for (const other of jobs || []) {
+    if (["done", "bought", "failed"].includes(other.status)) continue;
+    products.set(other.productTypeID, (products.get(other.productTypeID) || 0) + 1);
+  }
+  return products;
+}
+
+function jobInputsReady(candidate, products) {
+  return !(candidate.materials || []).some((material) => products.has(material.typeID) &&
+    products.get(material.typeID) - (candidate.productTypeID === material.typeID ? 1 : 0) > 0);
+}
+
+// One lazy index for a claim pass: a single scan of the corp hangars (only
+// blueprint types the plan uses, and only those items' states) plus bounded
+// passes over plan.jobs. Built on first use, so a pass that only sees
+// buy-instead jobs never touches inventory, and however many blueprint types
+// the pass walks, inventory is scanned once rather than once per type.
+function blueprintClaimIndex(plan) {
+  let blueprints = null; // typeID -> usable/free summary (see below)
+  let jobs = null; // typeID -> { active, firstScience }
+  const ensure = () => {
+    if (blueprints) return;
+    blueprints = new Map();
+    jobs = new Map();
+    // Products of open jobs, so a queued science job counts as the first
+    // eligible one only when claimJob would not skip it for inputs another
+    // open job makes (or because it is already installed).
+    const products = openProductCounts(plan.jobs);
+    for (const other of plan.jobs || []) {
+      if (["done", "bought", "failed"].includes(other.status)) continue;
+      const typeID = positive(other.blueprintTypeID);
+      if (!typeID) continue;
+      const summary = jobs.get(typeID) || { active: false, firstScience: null };
+      if (["claimed", "running"].includes(other.status)) summary.active = true;
+      if (other.science === true && other.status === "queued" && !other.industryJobID && !summary.firstScience && jobInputsReady(other, products)) summary.firstScience = other;
+      jobs.set(typeID, summary);
+    }
+    if (!plan.officeID) return;
+    let items = [];
+    let industry = null;
+    try {
+      items = corpItems(plan.corporationID, plan.officeID);
+      industry = deps.industry();
+    } catch (_) { return; }
+    for (const item of items) {
+      const typeID = positive(item.typeID);
+      if (!jobs.has(typeID)) continue;
+      let entry;
+      try { entry = { item, state: industry.getBlueprintState(item.itemID, item) || {} }; } catch (_) { continue; }
+      if (!usableBlueprint(entry)) continue;
+      const summary = blueprints.get(typeID) || { usable: true, usableOriginal: false, freeUsable: false, freeOriginal: false, freeCopy: false };
+      if (isOriginalBlueprint(entry)) summary.usableOriginal = true;
+      if (!entry.state.jobID) {
+        summary.freeUsable = true;
+        if (isOriginalBlueprint(entry)) summary.freeOriginal = true;
+        else if (isBlueprintCopy(entry)) summary.freeCopy = true;
+      }
+      blueprints.set(typeID, summary);
+    }
+  };
+  return {
+    blueprintsFor(typeID) { ensure(); return blueprints.get(typeID) || null; },
+    jobsFor(typeID) { ensure(); return jobs.get(typeID) || null; },
+  };
+}
+
+// A job is not claimable while the one blueprint it must run on is held:
+// installed in another job (its state carries a jobID), claimed by a builder
+// who is preparing it or buying it, or queued behind science on the original.
+// A free copy is a different item, so manufacturing and invention may still
+// run on it in parallel. Skipping here (rather than claiming and requeueing
+// in prepare) is what lets unrelated ready jobs be claimed meanwhile. Among
+// queued science jobs on one blueprint only the first eligible one may
+// proceed: later ones wait on it, never the other way round, so two queued
+// science jobs cannot mutually block. Science that owns no original at all
+// (only a copy) is not blocked by inventory either: prepareBlueprint then demands the
+// missing original, instead of waiting forever for one to appear.
+function blueprintClaimBlocked(plan, job, index) {
+  if (job.buyInstead || job.sourceIsRelic) return false;
+  const blueprintTypeID = positive(job.blueprintTypeID);
+  if (!blueprintTypeID) return false;
+  const blueprints = index.blueprintsFor(blueprintTypeID);
+  if (blueprints && blueprints.usable) {
+    const suitable = job.science
+      ? blueprints.freeOriginal || !blueprints.usableOriginal
+      : job.activity === "invention" ? blueprints.freeOriginal || blueprints.freeCopy
+      : blueprints.freeUsable;
+    if (!suitable) return true;
+  }
+  const others = index.jobsFor(blueprintTypeID);
+  const scienceAhead = Boolean(others && others.firstScience && others.firstScience !== job);
+  if (!others || (!others.active && !scienceAhead)) return false;
+  return !(blueprints && blueprints.freeCopy && !job.science &&
+    ["manufacturing", "reaction", "invention"].includes(job.activity));
+}
+
 function claimJob(plan, characterID) {
   const closed = (job) => ["done", "bought", "failed"].includes(job.status);
   const pending = new Set(plan.jobs.filter((job) => !closed(job))
     .map((job) => job.productTypeID));
+  const blueprintIndex = blueprintClaimIndex(plan);
+  // One aggregate of the industry division for this claim pass, built only
+  // if a deferred job actually needs it: every material of every deferred
+  // job reads the same counts instead of rescanning the hangar per material.
+  // Local to the pass, so the next pass rescans; normal claims never build it.
+  let industryCounts = null;
+  const deferredIndustryUnits = (typeID) => {
+    if (!industryCounts) {
+      industryCounts = new Map();
+      for (const item of corpItems(plan.corporationID, plan.officeID, FLAG_CORP_HANGAR_1 + INDUSTRY_DIVISION - 1)) {
+        if (item.singleton && isBlueprintItem(item)) continue;
+        const id = positive(item.typeID);
+        industryCounts.set(id, (industryCounts.get(id) || 0) + units(item));
+      }
+    }
+    return industryCounts.get(positive(typeID)) || 0;
+  };
   for (const job of plan.jobs) {
     if (job.status !== "queued" || job.industryJobID) continue;
     // Inputs another open job makes must be finished first.
@@ -924,12 +1044,22 @@ function claimJob(plan, characterID) {
     if (blocked) continue;
     if (job.activity === "manufacturing" && plan.jobs.some((other) => !closed(other) &&
         other.activity === "invention" && other.productTypeID === job.blueprintTypeID)) continue;
+    if (blueprintClaimBlocked(plan, job, blueprintIndex)) continue;
+    // A build deferred after its missing materials had no seller waits
+    // until the retry time, unless the materials have since been delivered
+    // to the industry hangar. Science and buy-instead jobs are untouched.
+    if (!job.science && !job.buyInstead && Number(job.materialRetryAt || 0) > Date.now() &&
+        !(job.materials || []).every((material) => deferredIndustryUnits(material.typeID) >= material.quantity)) continue;
     const check = characterMeetsJobSkills(characterID, job);
     if (!check.ok) {
       job.missingSkills = check.missing;
       continue;
     }
     delete job.missingSkills;
+    // An actual reclaim (retry expired, or materials delivered early) ends
+    // the deferral: drop its stale "no seller" error with the retry time.
+    if (Number(job.materialRetryAt || 0) > 0) delete job.error;
+    delete job.materialRetryAt;
     job.status = "claimed";
     job.claimedBy = positive(characterID);
     job.claimedAt = Date.now();
@@ -1015,14 +1145,37 @@ function adoptPersonalBlueprints(plan, bot, blueprintTypeID, receipt) {
   for (const item of items) moveToIndustry(plan, item, null, `adopt:${receipt}`);
 }
 
-// Corporation blueprints of a type at headquarters, best first.
-function corpBlueprints(plan, blueprintTypeID) {
+// Every corporation blueprint of a type at headquarters, best first,
+// including busy ones (state.jobID set while a job runs on them) and spent
+// copies. corpBlueprints below is the free, usable subset; the full list is
+// what tells an owned-but-busy original from one that was never bought.
+function allCorpBlueprints(plan, blueprintTypeID) {
   return corpItems(plan.corporationID, plan.officeID)
     .filter((item) => positive(item.typeID) === positive(blueprintTypeID))
     .map((item) => ({ item, state: deps.industry().getBlueprintState(item.itemID, item) || {} }))
-    .filter((entry) => !entry.state.jobID && (entry.state.original === true || Number(entry.state.runsRemaining) > 0 || entry.state.relic === true))
     .sort((left, right) => (Number(right.state.materialEfficiency) || 0) - (Number(left.state.materialEfficiency) || 0) ||
       Number(right.state.original === true) - Number(left.state.original === true));
+}
+
+function isOriginalBlueprint(entry) {
+  return Boolean(entry && entry.state && entry.state.original === true);
+}
+
+function isBlueprintCopy(entry) {
+  return Boolean(entry && entry.state && entry.state.original !== true && Number(entry.state.runsRemaining) > 0);
+}
+
+// An original, a copy with runs left, or a relic: anything a job could run on
+// once free. A copy with no runs left is spent and counts for nothing.
+function usableBlueprint(entry) {
+  return Boolean(entry && entry.state &&
+    (entry.state.original === true || Number(entry.state.runsRemaining) > 0 || entry.state.relic === true));
+}
+
+// Free, usable corporation blueprints of a type, best first.
+function corpBlueprints(plan, blueprintTypeID) {
+  return allCorpBlueprints(plan, blueprintTypeID)
+    .filter((entry) => !entry.state.jobID && usableBlueprint(entry));
 }
 
 // ---------------------------------------------------------------- funding and buying
@@ -1135,43 +1288,101 @@ async function prepareBlueprint(plan, bot, job, operation, kit) {
   }
   const blueprintTypeID = job.blueprintTypeID;
   adoptPersonalBlueprints(plan, bot, blueprintTypeID, job.id);
-  const owned = corpBlueprints(plan, blueprintTypeID);
+  // Free blueprints to run on, and every usable one including busy: a sole
+  // original installed in a job still counts as owned, so this job waits for
+  // it instead of demanding a second BPO. A claimed job on the same blueprint
+  // may be buying or preparing it, which is also a purchase already in
+  // progress. Only when neither exists is a blueprint missing.
+  const all = allCorpBlueprints(plan, blueprintTypeID);
+  const owned = all.filter((entry) => !entry.state.jobID && usableBlueprint(entry));
+  const usableAll = all.filter(usableBlueprint);
+  const busy = usableAll.filter((entry) => entry.state.jobID);
+  const freeOriginal = owned.find(isOriginalBlueprint);
+  const freeCopy = owned.find(isBlueprintCopy);
+  const wait = (message) => {
+    job.status = "queued";
+    job.claimedBy = null;
+    savePlan(plan);
+    return { requeued: message };
+  };
+  const use = (entry, receipt) => {
+    moveToIndustry(plan, entry.item, null, `${receipt}:${job.id}`);
+    return { blueprint: industry.getBlueprintByItemID(entry.item.itemID) || entry.item };
+  };
+  // Other open jobs on this blueprint. Queued science counts only ahead of
+  // this job and ready (its inputs are not made by another open job): the
+  // first eligible queued science job proceeds (and may buy the original it
+  // needs), later ones wait behind it, so queued science jobs can never
+  // mutually block. A claimed or running job counts wherever it sits: it is
+  // already proceeding on this blueprint.
+  let copyOpen = false;
+  let researchOpen = false;
+  let scienceAhead = false;
+  let activeOther = false;
+  let inventionOpen = false;
+  const jobIndex = plan.jobs.indexOf(job);
+  const openProducts = openProductCounts(plan.jobs);
+  plan.jobs.forEach((other, index) => {
+    if (other === job || !["queued", "claimed", "running"].includes(other.status)) return;
+    if (other.activity === "copying" && positive(other.productTypeID) === positive(blueprintTypeID)) copyOpen = true;
+    if (["research_material", "research_time"].includes(other.activity) &&
+        positive(other.productTypeID) === positive(blueprintTypeID)) researchOpen = true;
+    if (other.activity === "invention" && positive(other.productTypeID) === positive(blueprintTypeID)) inventionOpen = true;
+    if (positive(other.blueprintTypeID) === positive(blueprintTypeID)) {
+      if (["claimed", "running"].includes(other.status)) activeOther = true;
+      if (other.science === true &&
+          (other.status !== "queued" || (index < jobIndex && jobInputsReady(other, openProducts)))) scienceAhead = true;
+    }
+  });
+  // Waiting for whoever ahead of this job holds the original, if anyone.
+  const waitForHolder = () => {
+    if (scienceAhead) return wait("waiting for science on the blueprint");
+    if (activeOther) return wait("waiting for the claimed blueprint job");
+    return null;
+  };
   const source = graph.blueprintSource(graph.getServerGraph(), blueprintTypeID);
   if (job.activity === "invention") {
     // Invention runs on a copy; copy the original first.
-    const copy = owned.find((entry) => entry.state.original !== true && Number(entry.state.runsRemaining) > 0);
-    if (copy) {
-      for (const entry of [copy]) moveToIndustry(plan, entry.item, null, `bpc:${job.id}`);
-      return { blueprint: industry.getBlueprintByItemID(copy.item.itemID) || copy.item };
-    }
-    if (owned.some((entry) => entry.state.original === true) && !job.copyQueued) {
+    if (freeCopy) return use(freeCopy, "bpc");
+    if (freeOriginal && !job.copyQueued) {
+      if (copyOpen) return wait("waiting for the copy");
+      const held = waitForHolder();
+      if (held) return held;
       job.copyQueued = true;
       const definition = graph.getServerGraph().blueprints.get(blueprintTypeID) || {};
       const limit = Math.max(1, Number(definition.maxProductionLimit) || job.runs);
       scienceJob(plan, job, { activity: "copying", activityID: 5, productTypeID: blueprintTypeID, runs: 1, licensedRuns: Math.min(job.runs, limit) });
-      job.status = "queued";
-      job.claimedBy = null;
-      savePlan(plan);
-      return { requeued: "copy the original for invention" };
+      return wait("copy the original for invention");
     }
-    if (!owned.length) return { missing: [{ typeID: blueprintTypeID, quantity: 1, blueprint: true }] };
-    const copyOpen = plan.jobs.some((other) => other.activity === "copying" && other.productTypeID === blueprintTypeID &&
-      ["queued", "claimed", "running"].includes(other.status));
-    if (!copyOpen) {
-      markUnbuildable(plan, job, "no copy could be made for invention");
-      return { requeued: "no copy for invention" };
-    }
-    return { requeued: "waiting for the copy" };
+    if (copyOpen) return wait("waiting for the copy");
+    if (busy.length) return wait("the blueprint is in use");
+    const held = waitForHolder();
+    if (held) return held;
+    if (!usableAll.length) return { missing: [{ typeID: blueprintTypeID, quantity: 1, blueprint: true }] };
+    // A copy was queued from the original but none is open or usable now.
+    markUnbuildable(plan, job, "no copy could be made for invention");
+    return { requeued: "no copy for invention" };
   }
   if (job.science) {
-    const original = owned.find((entry) => entry.state.original === true);
-    if (original) {
-      moveToIndustry(plan, original.item, null, `bpo:${job.id}`);
-      return { blueprint: industry.getBlueprintByItemID(original.item.itemID) || original.item };
-    }
+    // Science runs on the original alone; a copy does not satisfy it. With
+    // no original owned at all this falls through to demanding one, so the
+    // first science job can buy the original a lone copy cannot replace.
+    if (freeOriginal) return use(freeOriginal, "bpo");
+    if (busy.some(isOriginalBlueprint)) return wait("the blueprint is in use");
+    const held = waitForHolder();
+    if (held) return held;
     return { missing: [{ typeID: blueprintTypeID, quantity: 1, blueprint: true }] };
   }
   if (owned.length) {
+    // A claimed/running job, science ahead, or open research holds the
+    // original: never reuse that same original here. Build on a free copy
+    // instead, or wait for the holder (claiming already let this job
+    // through on the promise of that copy).
+    if (activeOther || scienceAhead || researchOpen) {
+      if (freeCopy) return use(freeCopy, "bp");
+      if (researchOpen) return wait("waiting for research on the original");
+      return waitForHolder();
+    }
     const best = owned[0];
     // Full science: research an original before building with it.
     if (job.activity === "manufacturing" && best.state.original === true &&
@@ -1179,15 +1390,21 @@ async function prepareBlueprint(plan, bot, job, operation, kit) {
       job.researchQueued = true;
       const levels = Math.min(RESEARCH_LEVELS_PER_JOB, TARGET_ME - (Number(best.state.materialEfficiency) || 0));
       scienceJob(plan, job, { activity: "research_material", activityID: 4, productTypeID: blueprintTypeID, runs: levels });
-      job.status = "queued";
-      job.claimedBy = null;
-      savePlan(plan);
-      return { requeued: "research the original first" };
+      return wait("research the original first");
     }
-    moveToIndustry(plan, best.item, null, `bp:${job.id}`);
-    return { blueprint: industry.getBlueprintByItemID(best.item.itemID) || best.item };
+    return use(best, "bp");
   }
-  if (source.kind === "invention") return { requeued: "waiting for invention" };
+  if (busy.length) return wait("the blueprint is in use");
+  const held = waitForHolder();
+  if (held) return held;
+  if (source.kind === "invention") {
+    if (inventionOpen) return wait("waiting for invention");
+    // No invented copy and no invention job left to make one: use the
+    // existing unbuildable recovery (buy the product instead for a day)
+    // rather than waiting forever for an invention that is not coming.
+    markUnbuildable(plan, job, "no invented blueprint and no invention job");
+    return { requeued: "no invented blueprint; buying instead" };
+  }
   return { missing: [{ typeID: blueprintTypeID, quantity: 1, blueprint: true }] };
 }
 
@@ -1572,7 +1789,11 @@ async function procure(operation, bot, kit, plan) {
         } else if (unbought.some((item) => item.blueprint)) {
           markUnbuildable(plan, job, `no seller for blueprint ${unbought.find((item) => item.blueprint).typeID}`);
         } else {
-          releaseJob(plan, job, "queued", `no seller for ${unbought.map((item) => item.typeID).join(", ")}`);
+          // No seller for a material: defer this job so the builder works
+          // on other ready jobs instead of re-claiming and re-buying it in a
+          // loop. Science jobs have no materials and never reach here.
+          if (!job.science) job.materialRetryAt = Date.now() + MATERIAL_RETRY_MS;
+          releaseJob(plan, job, "queued", `no seller for ${unbought.map((item) => item.typeID).join(", ")}${job.science ? "" : "; waiting for materials before retrying"}`);
         }
       }
       operation.procure = [];
@@ -1739,7 +1960,8 @@ function overview(corporationID) {
     id: job.id, status: job.status, activity: job.activity || "manufacturing", typeID: positive(job.productTypeID || job.typeID),
     name: label(job.productTypeID || job.typeID), runs: Number(job.runs) || 0, units: Number(job.units || job.quantity) || 0,
     target: positive(job.target), targetName: job.target ? label(job.target) : "", reason: job.reason || "",
-    builderID: positive(job.claimedBy || job.characterID), message: String(job.message || "").slice(0, 160),
+    builderID: positive(job.claimedBy || job.characterID), message: String(job.error || job.message || "").slice(0, 160),
+    materialRetryAt: positive(job.materialRetryAt),
   }));
   const counts = {};
   for (const job of jobs) counts[job.status] = (counts[job.status] || 0) + 1;
@@ -1814,6 +2036,7 @@ module.exports = {
   wantsDelivery,
   _testing: {
     claimJob,
+    prepareBlueprint,
     serviceRunningJobs,
     priceOf,
     doctrineTargets,
