@@ -98,3 +98,137 @@ test("delivery failures keep the original job and never make it claimable for in
     deps.space = priorSpace;
   }
 });
+
+// Overview display data: one scanned stock map feeds targets and the queue
+// view without saving anything back.
+const overviewCorpID = 98000123;
+function overviewFixture({ plan, queueEntries = [], items = [], scanThrows = false } = {}) {
+  const deps = chain._testing.deps;
+  const saved = { corporations: deps.corporations, bots: deps.bots, itemStore: deps.itemStore, registry: deps.registry };
+  const rows = new Map([[`/_playerBotIndustryQueue_${overviewCorpID}`, { playerBotIndustryQueue: { entries: queueEntries, nextID: 99 } }]]);
+  let scans = 0;
+  chain._testing.reset();
+  delete chain._testing.memory.replanSoon;
+  chain._testing.setRepo({
+    ensureTable() {},
+    read: (table, key) => (rows.has(key) ? { success: true, data: rows.get(key) } : { success: false }),
+    write: (table, key, value) => { rows.set(key, value); writes.push([table, key, value]); return { success: true }; },
+  });
+  deps.corporations = () => ({ getCorporationRecord: () => ({ isNPC: false, deleted: false, ceoID: 1 }) });
+  deps.bots = () => ({ hasBotProfile: () => true, getPlanningRoster: () => [], listBots: () => [] });
+  deps.registry = () => ({
+    resolveItemByTypeID: (typeID) => ({ typeID: Number(typeID), name: `Type ${typeID}`, categoryID: 7 }),
+    resolveItemByName: () => ({ success: false }),
+  });
+  deps.itemStore = () => ({
+    listContainerItems: () => {
+      scans += 1;
+      if (scanThrows) throw new Error("stock scan unavailable");
+      return items;
+    },
+  });
+  chain._testing.memory.plans = plan ? { [overviewCorpID]: plan } : {};
+  return {
+    rows,
+    scans: () => scans,
+    restore() {
+      Object.assign(deps, saved);
+      chain._testing.reset();
+      delete chain._testing.memory.replanSoon;
+      chain._testing.setRepo({ ensureTable() {}, read: () => ({ success: false }), write: (...args) => writes.push(args) });
+      chain._testing.memory.plans = {};
+    },
+  };
+}
+
+function overviewPlan(overrides = {}) {
+  return {
+    corporationID: overviewCorpID, hubStationID: 60000001, officeID: 777,
+    plannedAt: "2026-12-12T00:00:00.000Z", targets: [], jobs: [], raw: {}, buy: {},
+    history: [], sold: [], needs: [], shortlist: [], ...overrides,
+  };
+}
+
+function stockItem(typeID, quantity, itemID) {
+  return { itemID, ownerID: overviewCorpID, locationID: 777, flagID: 115, typeID, stacksize: quantity, quantity, singleton: false };
+}
+
+test("overview stock is a scanned zero only when the scan succeeds", () => {
+  const targets = [
+    { typeID: 111, units: 5, reason: "doctrine", jobs: 1 },
+    { typeID: 222, units: 9, reason: "profit", jobs: 1 },
+    { typeID: 333, units: 12, wanted: 12, queueID: 44, reason: "queue", jobs: 1 },
+    { typeID: 444, units: 3, reason: "stock", jobs: 1 },
+  ];
+  const queueEntries = [{ id: 44, typeID: 333, name: "Type 333", quantity: 5, baseline: 7, status: "building" }];
+  let fixture = overviewFixture({ plan: overviewPlan({ targets }), queueEntries, items: [] });
+  try {
+    const view = chain.overview(overviewCorpID);
+    assert.equal(fixture.scans(), 1, "one stock scan feeds every target and queue entry");
+    assert.deepEqual(view.targets.map((target) => [target.available, target.targetUnits]), [[0, 5], [0, null], [0, 12], [0, 3]]);
+    assert.deepEqual(view.queue.map((entry) => [entry.inHangar, entry.built]), [[0, 0]]);
+  } finally { fixture.restore(); }
+
+  fixture = overviewFixture({ plan: overviewPlan({ targets }), queueEntries, scanThrows: true });
+  try {
+    const view = chain.overview(overviewCorpID);
+    assert.equal(fixture.scans(), 1);
+    assert.deepEqual(view.targets.map((target) => [target.available, target.targetUnits]), [[null, 5], [null, null], [null, 12], [null, 3]],
+      "a failed scan is unknown, not zero");
+    assert.deepEqual(view.queue.map((entry) => [entry.inHangar, entry.built]), [[null, null]]);
+  } finally { fixture.restore(); }
+
+  fixture = overviewFixture({ plan: overviewPlan({ targets, officeID: 0 }), queueEntries, items: [stockItem(333, 12, 1)] });
+  try {
+    const view = chain.overview(overviewCorpID);
+    assert.equal(fixture.scans(), 0, "no plan office means no scan to trust");
+    assert.deepEqual(view.targets.map((target) => target.available), [null, null, null, null]);
+  } finally { fixture.restore(); }
+});
+
+test("overview counts every job and totals the truncated lists", () => {
+  const jobs = Array.from({ length: 205 }, (_, index) => ({
+    id: index + 1, status: index < 201 ? "queued" : index < 204 ? "running" : "done",
+    activity: "manufacturing", productTypeID: 500, runs: 1, units: 3, target: 500, reason: "doctrine",
+  }));
+  const raw = Object.fromEntries(Array.from({ length: 65 }, (_, index) => [1000 + index, index + 1]));
+  const buy = Object.fromEntries(Array.from({ length: 62 }, (_, index) => [2000 + index, index + 1]));
+  const fixture = overviewFixture({ plan: overviewPlan({ jobs, raw, buy }) });
+  try {
+    const writesBefore = writes.length;
+    const view = chain.overview(overviewCorpID);
+    assert.equal(view.jobs.length, 200, "the job list itself stays truncated");
+    assert.deepEqual(view.counts, { queued: 201, running: 3, done: 1 }, "counts use all jobs, not the slice");
+    assert.deepEqual(view.totals, { jobs: 205, raw: 65, buy: 62 });
+    assert.equal(view.raw.length, 60);
+    assert.equal(view.buy.length, 60);
+    assert.equal(writes.length, writesBefore, "overview persists nothing");
+  } finally { fixture.restore(); }
+});
+
+test("overview queue built counts only stock past the baseline and keeps done entries done", () => {
+  const queueEntries = [
+    { id: 1, typeID: 111, name: "Type 111", quantity: 10, baseline: 3, status: "queued" },
+    { id: 2, typeID: 222, name: "Type 222", quantity: 4, baseline: 10, status: "building" },
+    { id: 3, typeID: 333, name: "Type 333", quantity: 5, baseline: 2, status: "done" },
+    { id: 4, typeID: 444, name: "Type 444", quantity: 6, baseline: 0, status: "queued" },
+  ];
+  const items = [stockItem(111, 8, 1), stockItem(222, 6, 2), stockItem(333, 3, 3), stockItem(444, 99, 4)];
+  const plan = overviewPlan({ targets: [{ typeID: 111, units: 13, wanted: 13, queueID: 1, reason: "queue", jobs: 1 }] });
+  const fixture = overviewFixture({ plan, queueEntries, items });
+  try {
+    const writesBefore = writes.length;
+    const view = chain.overview(overviewCorpID);
+    assert.equal(fixture.scans(), 1);
+    assert.deepEqual(view.queue.map((entry) => [entry.inHangar, entry.built, entry.status]), [
+      [8, 5, "queued"], [6, 0, "building"], [3, 5, "done"], [99, 6, "queued"],
+    ]);
+    assert.deepEqual(view.targets.map((target) => [target.available, target.targetUnits]), [[8, 13]],
+      "a queue target's absolute level is baseline plus quantity");
+    assert.equal(writes.length, writesBefore, "the queue view is not saved back");
+    assert.deepEqual(queueEntries.map((entry) => [entry.status, entry.inHangar, entry.built]), [
+      ["queued", undefined, undefined], ["building", undefined, undefined],
+      ["done", undefined, undefined], ["queued", undefined, undefined],
+    ], "stored queue entries are untouched");
+  } finally { fixture.restore(); }
+});

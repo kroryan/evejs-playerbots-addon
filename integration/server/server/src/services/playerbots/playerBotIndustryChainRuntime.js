@@ -1735,32 +1735,82 @@ function overview(corporationID) {
     }
   }
   const label = (typeID) => typeLabel(typeID);
-  const jobs = ((plan && plan.jobs) || []).slice(0, 200).map((job) => ({
+  const allJobs = (plan && plan.jobs) || [];
+  const counts = {};
+  for (const job of allJobs) counts[job.status] = (counts[job.status] || 0) + 1;
+  const jobs = allJobs.slice(0, 200).map((job) => ({
     id: job.id, status: job.status, activity: job.activity || "manufacturing", typeID: positive(job.productTypeID || job.typeID),
     name: label(job.productTypeID || job.typeID), runs: Number(job.runs) || 0, units: Number(job.units || job.quantity) || 0,
     target: positive(job.target), targetName: job.target ? label(job.target) : "", reason: job.reason || "",
     builderID: positive(job.claimedBy || job.characterID), message: String(job.message || "").slice(0, 160),
   }));
-  const counts = {};
-  for (const job of jobs) counts[job.status] = (counts[job.status] || 0) + 1;
   const listOf = (map) => Object.entries(map || {}).map(([typeID, quantity]) => ({ typeID: positive(typeID), name: label(typeID), quantity: Number(quantity) || 0 }))
     .sort((a, b) => b.quantity - a.quantity).slice(0, 60);
   let botRun = false;
   try { botRun = isBotRun(id); } catch (_) { botRun = false; }
+  // One physical stock scan for this corporation at the plan's industrial
+  // office. A failed scan or a plan without that office stays unknown
+  // (null), never a false zero. The display scan itself saves and
+  // replans nothing.
+  let stock = null;
+  if (plan && positive(plan.officeID)) {
+    try { stock = corpStock(id, plan.officeID); } catch (_) { stock = null; }
+    if (!stock || typeof stock !== "object") stock = null;
+  }
+  const physical = (typeID) => {
+    if (stock === null || !positive(typeID)) return null;
+    const available = Math.trunc(Number(stock[String(positive(typeID))]) || 0);
+    return available > 0 ? available : 0;
+  };
+  const wholeUnits = (value) => {
+    const number = Number(value);
+    return Number.isFinite(number) && number >= 0 ? Math.trunc(number) : null;
+  };
+  const queue = getQueue(id).map((entry) => {
+    const quantity = wholeUnits(entry.quantity);
+    const available = physical(entry.typeID);
+    const baseline = wholeUnits(entry.baseline) ?? 0;
+    // A finished entry stays finished at its full quantity; open entries
+    // count only what arrived past what was held when they were queued.
+    const built = entry.status === "done" ? quantity
+      : available === null || quantity === null ? null
+      : Math.max(0, Math.min(quantity, available - baseline));
+    return { ...entry, inHangar: available, built };
+  });
+  const queueByID = new Map(queue.map((entry) => [positive(entry.id), entry]));
+  const targetUnitsFor = (target) => {
+    const explicit = wholeUnits(target.targetUnits);
+    if (explicit !== null) return explicit;
+    if (target.reason === "queue") {
+      const entry = queueByID.get(positive(target.queueID));
+      if (entry && positive(entry.typeID) === positive(target.typeID)) {
+        const quantity = wholeUnits(entry.quantity);
+        if (quantity !== null) return quantity + (wholeUnits(entry.baseline) ?? 0);
+      }
+      return wholeUnits(target.wanted) ?? wholeUnits(target.units);
+    }
+    // Doctrine and ship-stock units are the stock level to hold. Profit
+    // units are a build batch, not a stock level, so they stay unclear.
+    if (target.reason === "doctrine" || target.reason === "stock") return wholeUnits(target.units) ?? wholeUnits(target.wanted);
+    return wholeUnits(target.wanted);
+  };
   return {
     enabled: enabled(),
     botRun,
     hubStationID: positive(plan && plan.hubStationID),
     plannedAt: plan ? plan.plannedAt : null,
-    targets: ((plan && plan.targets) || []).map((target) => ({ ...target, name: label(target.typeID) })),
+    targets: ((plan && plan.targets) || []).map((target) => ({
+      ...target, name: label(target.typeID), available: physical(target.typeID), targetUnits: targetUnitsFor(target),
+    })),
     jobs,
     counts,
+    totals: { jobs: allJobs.length, raw: Object.keys((plan && plan.raw) || {}).length, buy: Object.keys((plan && plan.buy) || {}).length },
     raw: listOf(plan && plan.raw),
     buy: listOf(plan && plan.buy),
     history: ((plan && plan.history) || []).slice(-20).reverse(),
     sold: ((plan && plan.sold) || []).slice(-15).reverse().map((row) => ({ ...row, name: label(row.typeID) })),
     builders: activeBuilders(id),
-    queue: getQueue(id),
+    queue,
     maxQueue: MAX_QUEUE,
     problem: plan ? "" : ((memory.planErrors && memory.planErrors.get(id)) ? `Planning failed: ${memory.planErrors.get(id)}` : planProblem(id)),
     canBuild: canBuild(id) || (!botRun && botMemberCount(id) > 0),

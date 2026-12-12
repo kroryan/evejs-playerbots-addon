@@ -43,6 +43,7 @@ const CORPORATION_LOGO_SIZES = new Set([32, 64, 128, 256, 512, 1024]);
 const MAX_SHIP_RENDER_BYTES = 512 * 1024;
 const MAX_CHARACTER_PORTRAIT_BYTES = 2 * 1024 * 1024;
 const SHIP_RENDER_SIZES = new Set([32, 64, 128, 256, 512]);
+const TYPE_ICON_SIZES = new Set([32, 64, 128, 256, 512, 1024]);
 const CHARACTER_PORTRAIT_SIZES = new Set([32, 64, 128, 256, 512, 1024]);
 const CHARACTER_PORTRAIT_TYPES = new Set(["image/jpeg", "image/png"]);
 const SHIP_RENDER_CACHE_MS = 6 * 60 * 60 * 1000;
@@ -81,7 +82,7 @@ function createDashboardServer(options = {}) {
   const findLocalPortrait = options.findLocalPortrait || defaultLocalPortraitFinder();
   const staticRoot = options.staticRoot || STATIC_ROOT;
   const logger = options.logger || { info() {}, warn() {} };
-  const shipRenderCache = new Map();
+  const typeImageCache = new Map();
   const readCacheMs = positiveInteger(options.readCacheMs ?? process.env.EVEJS_PLAYER_BOTS_DASHBOARD_CACHE_MS, DEFAULT_READ_CACHE_MS, 30_000);
   let server = null;
 
@@ -241,18 +242,22 @@ function createDashboardServer(options = {}) {
     }
   }
 
-  async function proxyShipRender(response, request, url) {
+  // Ship renders exist only for things that fly; every other type (minerals,
+  // modules, ammunition) has an icon instead. Both variations come from the
+  // official EVE image service with the same validation, bounds and caching;
+  // only the variation, allowed sizes and messages differ.
+  async function proxyTypeImage(response, request, url, { variation, sizes, invalidMessage, logLabel }) {
     const rawTypeID = Number(url.searchParams.get("typeID"));
     const rawSize = Number(url.searchParams.get("size") || 64);
     const typeID = Math.trunc(rawTypeID);
     const size = Math.trunc(rawSize);
     if (!Number.isSafeInteger(rawTypeID) || typeID <= 0 || typeID > 10_000_000 ||
-        !Number.isSafeInteger(rawSize) || !SHIP_RENDER_SIZES.has(size)) {
-      send(response, 400, "application/json; charset=utf-8", JSON.stringify({ error: "A valid ship type and render size are required." }));
+        !Number.isSafeInteger(rawSize) || !sizes.has(size)) {
+      send(response, 400, "application/json; charset=utf-8", JSON.stringify({ error: invalidMessage }));
       return;
     }
-    const cacheKey = `${typeID}:${size}`;
-    const cached = shipRenderCache.get(cacheKey);
+    const cacheKey = `${variation}:${typeID}:${size}`;
+    const cached = typeImageCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       send(response, 200, cached.contentType, request.method === "HEAD" ? Buffer.alloc(0) : cached.body, {
         "cache-control": "public, max-age=86400, stale-while-revalidate=604800",
@@ -260,7 +265,7 @@ function createDashboardServer(options = {}) {
       return;
     }
     try {
-      const upstream = await fetchImpl(`https://images.evetech.net/types/${typeID}/render?size=${size}`, {
+      const upstream = await fetchImpl(`https://images.evetech.net/types/${typeID}/${variation}?size=${size}`, {
         method: "GET",
         headers: { accept: "image/jpeg, image/png" },
         signal: AbortSignal.timeout(8_000),
@@ -279,15 +284,33 @@ function createDashboardServer(options = {}) {
         send(response, 502, "image/svg+xml; charset=utf-8", "");
         return;
       }
-      if (shipRenderCache.size >= 256) shipRenderCache.delete(shipRenderCache.keys().next().value);
-      shipRenderCache.set(cacheKey, { body, contentType, expiresAt: Date.now() + SHIP_RENDER_CACHE_MS });
+      if (typeImageCache.size >= 256) typeImageCache.delete(typeImageCache.keys().next().value);
+      typeImageCache.set(cacheKey, { body, contentType, expiresAt: Date.now() + SHIP_RENDER_CACHE_MS });
       send(response, 200, contentType, request.method === "HEAD" ? Buffer.alloc(0) : body, {
         "cache-control": "public, max-age=86400, stale-while-revalidate=604800",
       });
     } catch (error) {
-      logger.warn(`[PlayerBotsDashboard] Official ship render request failed: ${String(error && error.message || error).slice(0, 180)}`);
+      logger.warn(`[PlayerBotsDashboard] Official ${logLabel} request failed: ${String(error && error.message || error).slice(0, 180)}`);
       send(response, 503, "image/svg+xml; charset=utf-8", "", { "cache-control": "no-store" });
     }
+  }
+
+  async function proxyShipRender(response, request, url) {
+    return proxyTypeImage(response, request, url, {
+      variation: "render",
+      sizes: SHIP_RENDER_SIZES,
+      invalidMessage: "A valid ship type and render size are required.",
+      logLabel: "ship render",
+    });
+  }
+
+  async function proxyTypeIcon(response, request, url) {
+    return proxyTypeImage(response, request, url, {
+      variation: "icon",
+      sizes: TYPE_ICON_SIZES,
+      invalidMessage: "A valid type and icon size are required.",
+      logLabel: "type icon",
+    });
   }
 
   async function proxyCharacterPortrait(response, request, url) {
@@ -417,6 +440,13 @@ function createDashboardServer(options = {}) {
         return;
       }
       return proxyShipRender(response, request, url);
+    }
+    if (url.pathname === "/api/type-icon") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        send(response, 405, "text/plain; charset=utf-8", "Method not allowed.", { allow: "GET, HEAD" });
+        return;
+      }
+      return proxyTypeIcon(response, request, url);
     }
     if (url.pathname === "/api/character-portrait") {
       if (request.method !== "GET" && request.method !== "HEAD") {
