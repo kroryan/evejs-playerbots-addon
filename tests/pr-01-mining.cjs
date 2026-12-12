@@ -4,16 +4,44 @@ const fs = require("fs"),
   vm = require("vm"),
   assert = require("assert/strict");
 const results = [];
-const source = (slug, file = "playerBotOperationRuntime.js") =>
-  fs.readFileSync(
-    path.join(
-      process.env.EVEJS_SOURCE_ROOT ||
-        path.resolve(__dirname, "../integration/server"),
-      "server/src/services/playerbots",
-      file,
-    ),
-    "utf8",
+const runtimePath = (file = "playerBotOperationRuntime.js") =>
+  path.join(
+    process.env.EVEJS_SOURCE_ROOT ||
+      path.resolve(__dirname, "../integration/server"),
+    "server/src/services/playerbots",
+    file,
   );
+const source = (slug, file = "playerBotOperationRuntime.js") =>
+  fs.readFileSync(runtimePath(file), "utf8");
+// Load the actual module-online runtime used by mineNearestAsteroid. Its
+// storage/fitting/dogma collaborators are the simulated world below, which
+// holds the fixture ship's laser (item 9) initially offline; the fake dogma
+// service brings it online exactly as module-online.test.cjs models it.
+const moduleOnline = require(runtimePath("playerBotModuleOnlineRuntime.js"));
+const onlineLaser = { itemID: 9, typeID: 3001, moduleState: { online: false } };
+const onlineItems = new Map([[onlineLaser.itemID, onlineLaser]]);
+moduleOnline._testing.reset();
+moduleOnline._testing.deps.items = () => ({
+  findItemById: (id) => onlineItems.get(id) || null,
+});
+moduleOnline._testing.deps.fitting = () => ({
+  isEffectivelyOnlineModule: (item) =>
+    Boolean(item && item.moduleState && item.moduleState.online),
+  getFittedModuleItems: () => [...onlineItems.values()],
+});
+moduleOnline._testing.deps.logger = () => ({ warn() {} });
+moduleOnline._testing.deps.dogma = () => ({
+  Handle_SetModuleOnline([shipID, itemID]) {
+    const item = onlineItems.get(itemID);
+    assert.ok(item, `unexpected bring-online request for item ${itemID}`);
+    assert.ok(shipID > 0, "bring-online request needs the ship entity itemID");
+    item.moduleState.online = true;
+  },
+});
+function resetOnlineLaser() {
+  moduleOnline._testing.reset();
+  onlineLaser.moduleState.online = false;
+}
 function extract(s, name) {
   const re = new RegExp("^(?:async )?function " + name + "\\(", "m"),
     m = re.exec(s);
@@ -21,6 +49,11 @@ function extract(s, name) {
   const end = s.indexOf("\n}", m.index);
   assert.ok(end > m.index);
   return s.slice(m.index, end + 2);
+}
+function sourceConstant(s, name) {
+  const m = new RegExp("const " + name + " = (\\d+);").exec(s);
+  assert.ok(m, "Missing constant " + name);
+  return Number(m[1]);
 }
 function functions(s, names, context) {
   vm.createContext(context);
@@ -47,29 +80,54 @@ const record = (o, m) => {
   bot = { characterID: 1, characterName: "fixture" };
 async function mining() {
   const s = source("01-mining");
+  const maxEmptyMiningReturns = sourceConstant(
+    s,
+    "MAX_EMPTY_MINING_RETURNS",
+  );
   function context(cargo, unloaded) {
-    return functions(s, ["advanceMining"], {
-      Date,
-      WAIT_DELAY_MS: 300000,
-      DEFAULT_MARKET_STATION_ID: 10,
-      STEP_DELAY_MS: 5000,
-      TRAVEL_DELAY_MS: 5000,
-      BELT_DANGER_MS: 1800000,
-      ACTIVE_STATUSES: new Set(["active", "holding"]),
-      record,
-      saveOperation,
-      block,
-      getSpace: () => ({}),
-      getInventory: () => ({ unloadCargo: () => unloaded }),
-      oreInCargo: () => cargo,
-      addCounts: (a, b) => {
-        for (const k in b) a[k] = (a[k] || 0) + b[k];
+    return functions(
+      s,
+      [
+        "normalizePositiveInteger",
+        "stationSystemID",
+        "miningSystemOf",
+        "miningTripSystemOf",
+        "addCounts",
+        "advanceMining",
+      ],
+      {
+        Date,
+        WAIT_DELAY_MS: 300000,
+        DEFAULT_MARKET_STATION_ID: 10,
+        STEP_DELAY_MS: 5000,
+        TRAVEL_DELAY_MS: 5000,
+        BELT_DANGER_MS: 1800000,
+        MAX_EMPTY_MINING_RETURNS: maxEmptyMiningReturns,
+        ACTIVE_STATUSES: new Set(["active", "holding"]),
+        record,
+        saveOperation,
+        block,
+        worldData: {
+          getStationByID: (stationID) =>
+            ({ 10: { solarSystemID: 100 }, 20: { solarSystemID: 200 } })[
+              stationID
+            ] || null,
+          getStructureByID: () => null,
+          getAsteroidBeltsForSystem: (systemID) =>
+            systemID === 100 ? [{ itemID: 7 }] : [],
+        },
+        getSpace: () => ({}),
+        getInventory: () => ({ unloadCargo: () => unloaded }),
+        oreInCargo: () => cargo,
+        require: (p) => {
+          if (p === "./playerBotEconomyRuntime")
+            return { isJitaStation: () => false };
+          if (p === "./playerBotMoonMiningRuntime")
+            return { fieldFor: () => null, nextRock: () => 0 };
+          throw new Error("unexpected require " + p + " in mining fixture");
+        },
       },
-      require: (p) => {
-        assert.equal(p, "./playerBotEconomyRuntime");
-        return { isJitaStation: () => false };
-      },
-    });
+    );
   }
   const op = () => ({
     stage: "unload",
@@ -136,8 +194,6 @@ async function mining() {
         Object.assign(c, {
           getCharacterRecord: () => ({ shipTypeID: 32880 }),
           getMiningModules: () => [{}],
-          worldData: { getAsteroidBeltsForSystem: () => [{ itemID: 7 }] },
-          stationSystemID: () => 100,
           pickBelt: () => null,
           findNearestMiningStation: () => ({
             stationID: 20,
@@ -154,8 +210,14 @@ async function mining() {
     );
   const sp = source("01-mining", "playerBotSpaceRuntime.js");
   function spaceContext() {
+    resetOnlineLaser();
     let valid = true;
-    const e = { position: { x: 0, y: 0, z: 0 }, mode: "STOP" },
+    const e = {
+        itemID: 9001,
+        position: { x: 0, y: 0, z: 0 },
+        mode: "STOP",
+        activeModuleEffects: new Map(),
+      },
       session = {},
       rocks = [
         {
@@ -170,7 +232,11 @@ async function mining() {
     const c = functions(sp, ["mineNearestAsteroid"], {
       Map,
       Set,
-      log: { info() {} },
+      log: { info() {}, warn() {} },
+      unmineableYield: new Map(),
+      incompatibleMining: new Set(),
+      describeError: (error) =>
+        String((error && error.message) || error || "UNKNOWN_ERROR"),
       ensureActorInSpace: () => ({
         entity: e,
         session,
@@ -183,12 +249,16 @@ async function mining() {
         addTarget: () => ({ success: true }),
       },
       getDogmaService: () => ({ Handle_Activate() {}, Handle_Deactivate() {} }),
-      require: (p) =>
-        p.includes("miningNpc")
-          ? { resolveAvailableMineableTargetEntries: () => rocks }
-          : class {
-              Handle_CmdFollowBall() {}
-            },
+      require: (p) => {
+        if (p === "./playerBotModuleOnlineRuntime") return moduleOnline;
+        if (p.includes("miningNpc"))
+          return { resolveAvailableMineableTargetEntries: () => rocks };
+        if (p.includes("beyonceService"))
+          return class {
+            Handle_CmdFollowBall() {}
+          };
+        throw new Error("unexpected require " + p + " in space fixture");
+      },
     });
     return {
       c,

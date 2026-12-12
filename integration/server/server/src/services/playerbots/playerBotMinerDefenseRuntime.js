@@ -103,6 +103,14 @@ function guarded(bot, details = {}) {
   } catch (_) { return false; }
 }
 
+// The tank fraction at which this pilot turns and leaves. Careful miners
+// leave earlier, bold ones hold longer; respond() and the mining operation
+// share this so the two never disagree about fleeing.
+function fleeThreshold(characterID) {
+  try { return FLEE_TANK * (1.4 - 0.8 * require("./playerBotLifeRuntime").traits(characterID).risk); }
+  catch (_) { return FLEE_TANK; }
+}
+
 // The first hit: decide to fight or leave, and say so. Returns the action
 // recorded on the mining operation ("defend" or "retreat").
 function respond(bot, attacker, scene, operation, operationRuntime, details = {}) {
@@ -115,9 +123,7 @@ function respond(bot, attacker, scene, operation, operationRuntime, details = {}
   // Rats get the drones; a pilot (a person or another bot) is not fought:
   // the miner warps off, as a player in a barge would.
   const byPilot = Boolean(attacker && (attacker.session || positive(attacker.pilotCharacterID)));
-  // Careful miners leave earlier, bold ones hold longer.
-  let fleeAt = FLEE_TANK;
-  try { fleeAt = FLEE_TANK * (1.4 - 0.8 * require("./playerBotLifeRuntime").traits(bot.characterID).risk); } catch (_) { fleeAt = FLEE_TANK; }
+  const fleeAt = fleeThreshold(bot.characterID);
   const fight = Boolean(!byPilot && attached && attached.entity && tankLeft(attached.entity) >= fleeAt && armed(bot, attached));
   const action = fight ? "defend" : "retreat";
   // Hits keep coming every few seconds: record a new attacker or a change of
@@ -157,4 +163,4 @@ function recallCombatDrones(bot) {
   }
 }
 
-module.exports = { FLEE_TANK, DRONE_RECALL_WAIT_MS, enabled, tankLeft, armed, respond, engage, recallCombatDrones, shouldWaitForDroneRecall, callForHelp, guarded, _testing: { lastCall, deps } };
+module.exports = { FLEE_TANK, DRONE_RECALL_WAIT_MS, enabled, tankLeft, fleeThreshold, armed, respond, engage, recallCombatDrones, shouldWaitForDroneRecall, callForHelp, guarded, _testing: { lastCall, deps } };

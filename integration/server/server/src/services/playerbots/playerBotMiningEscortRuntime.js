@@ -50,6 +50,25 @@ function escortShipWasDestroyed(bot, operation) {
     operation && (operation.escortShipLost === true || operation.miningEscortDestroyed === true);
 }
 
+// An escort operation record whose ship was lost does not cover its belt,
+// whatever stage the record is still sitting in.
+function escortRecordDestroyed(entry) {
+  return entry.escortShipLost === true || entry.miningEscortDestroyed === true ||
+    Number(readCharacter(entry.characterID).shipTypeID) === 670;
+}
+
+// Pilots a player is directing (in the player's own fleet) keep the player's
+// orders: escort assignment must never start autonomous combat work for them.
+// The capacity runtime owns that signal; a caller that already computed the
+// set for a director pass may pass it through options instead.
+function humanControlledIDs(referenceBots, provided) {
+  if (provided instanceof Set || Array.isArray(provided)) return new Set(Array.from(provided, Number));
+  try {
+    const result = require("./playerBotCapacityRuntime").getHumanControlledBotIDs(referenceBots);
+    return result instanceof Set ? result : new Set(Array.from(result || [], Number));
+  } catch (_) { return new Set(); }
+}
+
 function isActiveEscort(operation, requiredTier = 1) {
   if (!operation || operation.kind !== "combat" || !["active", "holding"].includes(operation.status) ||
       !operation.miningEscortGroupKey ||
@@ -156,7 +175,8 @@ function findPendingMiningEscortRequest(bot, options = {}) {
     const requiredTier = getRequiredSecurityFitTier(systemID);
     if (requireFit && fitTier < requiredTier) continue;
     const alreadyCovered = activeOperations.some((entry) =>
-      String(entry.miningEscortGroupKey || "") === groupKey && isActiveEscort(entry, requiredTier));
+      String(entry.miningEscortGroupKey || "") === groupKey && isActiveEscort(entry, requiredTier) &&
+      !escortRecordDestroyed(entry));
     if (alreadyCovered) continue;
     const route = require("./playerBotSpaceRuntime").previewSystemRoute(bot, systemID);
     if (!route || route.success !== true) continue;
@@ -176,6 +196,8 @@ function findPendingMiningEscortRequest(bot, options = {}) {
       scannedAt,
     });
   }
+  if (!requests.length) return null;
+  if (humanControlledIDs([bot], options.humanControlledBotIDs).has(Number(bot.characterID))) return null;
   requests.sort((left, right) => Number(right.sameCorporation) - Number(left.sameCorporation) ||
     left.hops - right.hops || right.scannedAt - left.scannedAt ||
     Number(left.characterID) - Number(right.characterID));
@@ -194,15 +216,22 @@ function ensureMiningEscort(miner, miningOperation) {
   if (!groupKey) return { assigned: false, changed: false, reason: "mining-grid-not-known" };
 
   const requiredTier = getRequiredSecurityFitTier(systemID);
-  const changed = miningOperation.miningEscortGroupKey !== groupKey ||
+  let changed = miningOperation.miningEscortGroupKey !== groupKey ||
     Number(miningOperation.escortRequiredTier) !== requiredTier;
   miningOperation.miningEscortGroupKey = groupKey;
   miningOperation.miningEscortSystemID = systemID;
   miningOperation.escortRequiredTier = requiredTier;
 
   const current = getEscortState(miningOperation);
-  if (current.destroyed) return { ...current, changed };
-  if (current.assigned) return { ...current, changed };
+  if (current.destroyed) {
+    // The assigned guard's ship is gone: drop the stale assignment and look
+    // for a replacement below (still honouring the retry gate), instead of
+    // returning the destroyed guard on every poll until the trip ends.
+    miningOperation.escortCharacterID = 0;
+    miningOperation.escortCharacterName = "";
+    miningOperation.escortFitTier = 0;
+    changed = true;
+  } else if (current.assigned) return { ...current, changed };
 
   const now = Date.now();
   if (Number(miningOperation.escortRetryAfterAtMs) > now) {
@@ -234,10 +263,14 @@ function ensureMiningEscort(miner, miningOperation) {
 
   const minerCorporationID = Number(miner.corporationID) ||
     Number(readCharacter(miner.characterID).corporationID) || 0;
+  const controlledIDs = humanControlledIDs(bots);
   const candidates = [];
   for (const bot of bots) {
     if (!bot || Number(bot.characterID) === Number(miner.characterID) || !ESCORT_SPECIALTIES.has(bot.specialty) ||
         bot.status === "paused" || bot.autonomyPaused === true) continue;
+    // A pilot a player is directing keeps the player's orders; autonomous
+    // escort combat work never takes it over.
+    if (controlledIDs.has(Number(bot.characterID))) continue;
     if (activeByCharacter.has(Number(bot.characterID))) continue;
     if (require("./playerBotLocalDefenseAdapter").hasLease(bot.characterID) ||
         require("./playerBotInterruptRuntime").hasPending(bot.characterID) ||

@@ -1220,13 +1220,13 @@
     "server/src/services/playerbots/playerBotMinerDefenseRuntime.js": {
       "baseSha256": null,
       "subsystem": "playerbots-core",
-      "sourceSha256": "7a2544d81a6910b9f87915d7a452ece2f17f431ca94c94b092a82b5bb33ed9d7",
-      "overlaySha256": "7a2544d81a6910b9f87915d7a452ece2f17f431ca94c94b092a82b5bb33ed9d7"
+      "sourceSha256": "6fdfa2bf42bfee7d759b9deda81486faf525876732d3038de81cb2b8d2f2570a",
+      "overlaySha256": "6fdfa2bf42bfee7d759b9deda81486faf525876732d3038de81cb2b8d2f2570a"
     },
     "server/src/services/playerbots/playerBotMiningEscortRuntime.js": {
       "baseSha256": null,
-      "sourceSha256": "abc59ebbed6899dcffb54acc60cc92aab5ff14df6de75ffc01d5cbd6782d378f",
-      "overlaySha256": "abc59ebbed6899dcffb54acc60cc92aab5ff14df6de75ffc01d5cbd6782d378f",
+      "sourceSha256": "1d5c6d98160ead66b7c10df071c5d545318795638420b9553a6fce87e64776cb",
+      "overlaySha256": "1d5c6d98160ead66b7c10df071c5d545318795638420b9553a6fce87e64776cb",
       "subsystem": "playerbots-core"
     },
     "server/src/services/playerbots/playerBotModuleOnlineRuntime.js": {
@@ -1285,8 +1285,8 @@
     },
     "server/src/services/playerbots/playerBotOperationRuntime.js": {
       "baseSha256": null,
-      "sourceSha256": "0a1125c0f45f58369eb2acdb3c981b39e5b41b9d4c3b4bdf7e3357908110f9a4",
-      "overlaySha256": "0a1125c0f45f58369eb2acdb3c981b39e5b41b9d4c3b4bdf7e3357908110f9a4",
+      "sourceSha256": "2fb6e3a158717abc43211383e5b3456d5c953b5d36dae92e8606d3c525405dec",
+      "overlaySha256": "2fb6e3a158717abc43211383e5b3456d5c953b5d36dae92e8606d3c525405dec",
       "subsystem": "playerbots-core"
     },
     "server/src/services/playerbots/playerBotOpsSummary.js": {
