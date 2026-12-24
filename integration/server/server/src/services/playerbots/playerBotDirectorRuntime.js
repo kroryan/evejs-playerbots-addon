@@ -417,6 +417,11 @@ function prewarmDirectorWorkerCaches() {
   }
 }
 
+function assignedFitPending(characterID) {
+  try { return require("./playerBotFleetCommandRuntime").hasAssignedFleetFit(characterID); }
+  catch (_) { return false; }
+}
+
 function isBusy(characterID) {
   if (require("./playerBotLocalDefenseAdapter").hasLease(characterID)) return true;
   // A bot a fleet commander has put on fleet duty takes no director work,
@@ -434,7 +439,9 @@ function isBusy(characterID) {
     String(operation.lastError || "").includes("CannotCreatePinWrongPlanetType") &&
     !require("../planet/planetRuntimeStore").getColony(operation.planetID, characterID);
   if (operations.hasActiveOperation(characterID) || operation?.pending || operation?.loadSheddingPaused === true ||
-      (operation?.kind === "upgrade" && operation?.resumeCombat && !["stopped", "completed"].includes(operation.status)) ||
+      // Match assertCanStart: a settled, blocked combat refill does not own the pilot.
+      (operation?.kind === "upgrade" && operation.resumeCombat && !["stopped", "completed"].includes(operation.status) &&
+        (operation.status !== "blocked" || operation.pendingBuyOrder)) ||
       (operation?.status === "review" && !retryableColonyReview)) return true;
   const structureRuntime = require("./playerBotStructureRuntime");
   const bot = require("./playerBotRuntime").getBotByCharacterID(Number(characterID));
@@ -1018,9 +1025,26 @@ function enforceUpgradeMarketArrivalLimit(options = {}, budget = null) {
     const characterID = Number(operation.characterID) || 0;
     const bot = botsByID.get(characterID);
     if (!bot) return;
+    // Any listed upgrade can be replaced during a yield, including on the
+    // capacity-only pass. Never queue a new order for the old destination.
+    if (activeBudget && typeof operationRuntime.peekOperation === "function") {
+      const live = operationRuntime.peekOperation(characterID);
+      if (!live || live.kind !== "upgrade" || live.operationID !== operation.operationID ||
+          Number(live.characterID) !== characterID || !["active", "holding"].includes(live.status)) return;
+      operation = live;
+    }
     const sourceStationID = Number(operation.sourceStationID) || 0;
     const restoreSource = Number.isSafeInteger(sourceStationID) && sourceStationID > 0 &&
       sourceStationID !== Number(operation.marketStationID);
+    let heldByPlayer = humanControlledBotIDs.has(characterID);
+    // The roster snapshot can predate a human fleet takeover during a yield.
+    // Keep the dashboard order and route intact even if control is uncertain.
+    const dashboardOrder = operation.autonomous === false && operation.dashboardUpgrade === true;
+    if (dashboardOrder && !heldByPlayer && (activeBudget || options.humanControlledBotIDs instanceof Set)) {
+      try { heldByPlayer = BOT_CAPACITY.getHumanControlledBotIDs([bot]).has(characterID); }
+      catch (_) { heldByPlayer = true; }
+    }
+    if (dashboardOrder && heldByPlayer) return;
     if (options.skipRetarget !== true && (restoreSource || shouldRetargetUpgradeMarket(operation)) &&
         Number(operation.spent) <= 0 && !operation.pending && !operation.pendingBuyOrder && !Number(operation.newShipID) &&
         ["to-market", "buy"].includes(operation.stage)) {
@@ -1037,7 +1061,10 @@ function enforceUpgradeMarketArrivalLimit(options = {}, budget = null) {
         // Repair a destination overwritten by the old global pass once.
         // The next normal navigation step resumes toward the real source.
         const destinationStationID = restoreSource ? sourceStationID :
-          planDirectorUpgradeStation(bot, operation, operationRuntime);
+          planDirectorUpgradeStation(bot, operation, operationRuntime, {
+            autonomous: operation.autonomous === true,
+            humanControlled: heldByPlayer,
+          });
         if (!restoreSource && destinationStationID !== null) {
           retargetChecks += 1;
           retargetCheckedAt.delete(retargetKey);
@@ -1057,7 +1084,7 @@ function enforceUpgradeMarketArrivalLimit(options = {}, budget = null) {
     }
     const destinationSystemID = stationSystemID(operation.marketStationID);
     const currentSystemID = Number(botSystemIDs.get(characterID)) || 0;
-    if (!destinationSystemID || currentSystemID === destinationSystemID || humanControlledBotIDs.has(characterID)) return;
+    if (!destinationSystemID || currentSystemID === destinationSystemID || heldByPlayer) return;
     const arrivals = Number(incoming.get(destinationSystemID)) || 0;
     const residents = Number(residentCounts.get(destinationSystemID)) || 0;
     const systemLimit = marketArrivalLimit(destinationSystemID, limit);
@@ -1960,10 +1987,30 @@ function chooseIdleSovereigntySecurity(bot, operationRuntime, options = {}) {
 }
 
 
+// Per-pass only. An unresolved upgrade must not be replaced by another
+// specialty's hot quote while the director walks the pilot's priorities.
+const pendingLocalUpgrades = new WeakSet();
+
 // R3: a cold snapshot is a pending planning decision, not a missing market.
 // Reconsider on the director's normal retry; no purchase or route is created.
-function planDirectorUpgradeStation(bot, rung, operations) {
+function planDirectorUpgradeStation(bot, rung, operations, options = {}) {
   if (typeof operations.findUpgradeMarketStation !== "function") return hubStationFor(bot);
+  if (typeof operations.prepareUpgradeMarketNeeds === "function") {
+    // Let the selector request each distinct quantity set only when it is
+    // needed. A null result is a deferred decision, including naked refits.
+    const existing = Boolean(rung.kind || rung.operationID);
+    const autonomous = options.autonomous !== false && !options.humanControlled &&
+      (!existing || (rung.kind === "upgrade" && rung.autonomous === true));
+    const dashboardUpgrade = !options.humanControlled && rung.kind === "upgrade" && Boolean(rung.operationID) &&
+      rung.autonomous === false && rung.dashboardUpgrade === true;
+    const stationID = operations.findUpgradeMarketStation(bot, rung, null, {
+      ...options, autonomous, dashboardUpgrade, planning: true,
+    });
+    if (stationID === null && !existing && options.marketPlan?.identity) {
+      pendingLocalUpgrades.add(bot);
+    }
+    return stationID || null;
+  }
   const economy = require("./playerBotEconomyRuntime");
   if (typeof operations.getUpgradePackageNeeds !== "function" ||
       typeof economy.getUpgradePlanningCandidates !== "function") {
@@ -1976,9 +2023,10 @@ function planDirectorUpgradeStation(bot, rung, operations) {
 
 // R5: every director upgrade assignment must wait for a completed snapshot.
 function planDirectorUpgradeAssignment(bot, rung, operations, role, extra = {}) {
-  const marketStationID = planDirectorUpgradeStation(bot, rung, operations);
+  const marketPlan = {};
+  const marketStationID = planDirectorUpgradeStation(bot, rung, operations, { ...extra, marketPlan });
   if (marketStationID === null) return null;
-  return { kind: "upgrade", role, marketStationID, ...extra };
+  return { kind: "upgrade", role, marketStationID, ...extra, ...(marketPlan.identity ? { marketPlan } : {}) };
 }
 
 const DOCKED_REARM_COOLDOWN_MS = 5 * 60_000;
@@ -2075,18 +2123,15 @@ function chooseNakedShipRefitAssignment(bot, operations, options = {}) {
   const allowance = typeof operations.corpShipAllowance === "function"
     ? Math.max(0, Number(operations.corpShipAllowance(bot)) || 0)
     : 0;
-  const marketStationID = typeof operations.findUpgradeMarketStation === "function"
-    ? Number(operations.findUpgradeMarketStation(bot, upgrade)) || 0
-    : Number(hubStationFor(bot)) || 0;
-  if (!marketStationID) return null;
   const minUpgradeBalance = getDirectorUpgradeMinBalance(operations, bot, upgrade);
+  if (!Number.isFinite(minUpgradeBalance)) {
+    if (operations.prepareUpgradeMarketNeeds?.(bot, upgrade, { autonomous: true }).identity) {
+      pendingLocalUpgrades.add(bot);
+    }
+    return null;
+  }
   if (balance + allowance < minUpgradeBalance) return null;
-  return {
-    kind: "upgrade",
-    role: naturalRole,
-    rung: upgrade,
-    marketStationID,
-  };
+  return planDirectorUpgradeAssignment(bot, upgrade, operations, naturalRole, { rung: upgrade });
 }
 
 async function maybeRearmDockedBot(bot, now = Date.now()) {
@@ -2175,9 +2220,10 @@ function chooseRearmAssignment(bot, role, operationRuntime, options = {}, upgrad
     const needed = getDirectorUpgradeMinBalance(operationRuntime, bot, rung);
     if (!Number.isFinite(needed)) { note("waiting for asynchronous upgrade-price estimate"); return null; }
     if (balance + allowance >= needed) {
-      const marketStationID = planDirectorUpgradeStation(bot, rung, operationRuntime);
+      const marketPlan = {};
+      const marketStationID = planDirectorUpgradeStation(bot, rung, operationRuntime, { marketPlan });
       if (marketStationID === null) { note("waiting for asynchronous ship-market snapshot"); return null; }
-      return { kind: "upgrade", role, rung, marketStationID };
+      return { kind: "upgrade", role, rung, marketStationID, ...(marketPlan.identity ? { marketPlan } : {}) };
     }
     const free = typeof freeCombatShip === "function" ? freeCombatShip(bot, role, rung, dockedAt, character) : null;
     if (free) return free;
@@ -2261,6 +2307,7 @@ function minerPatrolSystem(bot, operations) {
 }
 
 function chooseAssignment(bot, options = {}) {
+  pendingLocalUpgrades.delete(bot);
   // The HQ steward stays at its headquarters (playerBotHqStewardRuntime).
   try { if (require("./playerBotHqStewardRuntime").isSteward(bot && bot.characterID)) return null; } catch (_) { /* no steward */ }
   try { fitDoctrines()?.tickDirectorPilot(bot); } catch (_) {}
@@ -2280,6 +2327,7 @@ function chooseAssignment(bot, options = {}) {
   const structureMaintenanceAssignment = chooseStructureMaintenanceAssignment(
     bot, structureMaintenancePlan, operations, options,
   );
+  if (pendingLocalUpgrades.has(bot)) return null;
   if (structureMaintenanceAssignment) return structureMaintenanceAssignment;
   const headquartersStructure = options.headquartersStructure || null;
   const packageItem = combatJob ? null : structureRuntime.findStructurePackage(bot);
@@ -2298,15 +2346,19 @@ function chooseAssignment(bot, options = {}) {
       (earnedProfit >= Number(logisticsUpgrade.minBalance) ||
         structureRuntime.canFundStructureLogisticsUpgradeWithSeedCapital?.(bot, logisticsUpgrade.minBalance)) &&
       !upgradeCoolingDown(peekDirectorOperation(operations, bot.characterID));
+    const marketPlan = {};
+    const marketStationID = canFundLogistics && packageItem && !packageFits
+      ? planDirectorUpgradeStation(bot, logisticsUpgrade, operations, { marketPlan }) : 0;
+    if (marketStationID === null) return null;
     const headquartersAssignment = chooseHeadquartersAssignment({
       hasOwnedStructure: false,
       structurePackage: packageItem,
       canCarryPackage: Boolean(packageFits),
       purchasePlan: structurePurchasePlan,
       logisticsUpgrade: canFundLogistics ? logisticsUpgrade : null,
-      marketStationID: canFundLogistics && packageItem && !packageFits
-        ? planDirectorUpgradeStation(bot, logisticsUpgrade, operations) : 0,
+      marketStationID,
     });
+    if (headquartersAssignment?.kind === "upgrade" && marketPlan.identity) headquartersAssignment.marketPlan = marketPlan;
     if (headquartersAssignment) return headquartersAssignment;
   }
   const corporationBaseAssignment = options.prioritizeCorporationStructure && !combatJob
@@ -2329,6 +2381,7 @@ function chooseAssignment(bot, options = {}) {
   if (structurePurchasePlan) return { kind: "structure-procurement", plan: structurePurchasePlan };
   const nakedRefit = chooseNakedShipRefitAssignment(bot, operations, options);
   if (nakedRefit) return nakedRefit;
+  if (pendingLocalUpgrades.has(bot)) return null;
   // Between jobs, a pilot far from its corporation's headquarters flies home
   // first, so its next job is found around home (playerBotHomeBaseRuntime.js).
   if (!options.prioritizeHeadquarters && options.skipReturnHome !== true) {
@@ -2441,6 +2494,7 @@ function chooseAssignment(bot, options = {}) {
   const workContext = { operations, balance, lastCycle, structureRuntime };
   if (!combatJob && workOrder[0] !== primaryKind) {
     const lead = tryWorkKind(workOrder[0], bot, options, workContext);
+    if (pendingLocalUpgrades.has(bot)) return null;
     if (lead) return lead;
   }
   if (primaryKind === "planetary") {
@@ -2450,6 +2504,7 @@ function chooseAssignment(bot, options = {}) {
   // Explorers scan, chart wormholes and hack sites (playerBotExplorationRuntime).
   if (primaryKind === "exploration") {
     const exploration = tryWorkKind("exploration", bot, options, workContext);
+    if (pendingLocalUpgrades.has(bot)) return null;
     if (exploration) return exploration;
   }
   // Raw materials mining and PI do not cover (gas, moon materials, relics,
@@ -2493,6 +2548,7 @@ function chooseAssignment(bot, options = {}) {
     try { market = require("./playerBotCorpMarketRuntime").planFor(bot); } catch (_) { market = null; }
     if (market) return market;
     const tradeAssignment = chooseTradeAssignment(bot, options, balance, operations);
+    if (pendingLocalUpgrades.has(bot)) return null;
     if (tradeAssignment) return tradeAssignment;
     if (tradeAssignment === null) return chooseByWorkOrder(workOrder, ["trade"], bot, options, workContext);
   }
@@ -2538,7 +2594,10 @@ function chooseAssignment(bot, options = {}) {
     ? Number(operationRuntime.corpShipAllowance(bot)) || 0 : 0;
   if (options.skipUpgrade !== true && upgrade && balance + combatReplenishAllowance >= getDirectorUpgradeMinBalance(operationRuntime, bot, upgrade) && combatUpgradeEarned &&
       !upgradeCoolingDown(peekDirectorOperation(operations, bot.characterID))) {
-    const marketStationID = planDirectorUpgradeStation(bot, upgrade, operationRuntime);
+    const marketPlan = {};
+    const marketStationID = planDirectorUpgradeStation(bot, upgrade, operationRuntime, {
+      marketPlan, ...(warShipSupport ? { maxSpend: Math.min(balance, Number(warShipSupport.availableBudget) || 0) } : {}),
+    });
     if (marketStationID === null) {
       if (options.noJobReasons) options.noJobReasons.set(Number(bot.characterID), "waiting for asynchronous ship-market snapshot");
       return null;
@@ -2547,6 +2606,7 @@ function chooseAssignment(bot, options = {}) {
       kind: "upgrade",
       role,
       marketStationID,
+      ...(marketPlan.identity ? { marketPlan } : {}),
       ...(warShipSupport ? {
         maxSpend: Math.min(balance, Number(warShipSupport.availableBudget) || 0),
         warMobilizationSupportID: warShipSupport.supportID,
@@ -2602,6 +2662,7 @@ function chooseAssignment(bot, options = {}) {
     // (Luna, 2026-12-08), in a combat ship of its own.
     if (!objective) {
       const guard = chooseIdleSovereigntySecurity(bot, operationRuntime, options);
+      if (pendingLocalUpgrades.has(bot)) return null;
       if (guard) return guard;
     }
     // Sovereignty pilots only deploy sovereignty hubs and run entosis links.
@@ -2631,9 +2692,7 @@ function explorationShipStep(bot, operations) {
     if (!hull || upgradeCoolingDown(operations.getOperation(bot.characterID))) return null;
     const balance = Number(getCharacterWallet(bot.characterID)?.balance) || 0;
     if (balance < Number(hull.minBalance)) return null;
-    const marketStationID = planDirectorUpgradeStation(bot, hull, operations);
-    if (marketStationID === null) return null;
-    return { kind: "upgrade", role: "exploration", rung: hull, marketStationID };
+    return planDirectorUpgradeAssignment(bot, hull, operations, "exploration", { rung: hull });
   } catch (_) { return null; }
 }
 
@@ -2656,9 +2715,7 @@ function chooseFallbackAssignment(bot, operations) {
     const balance = Number(getCharacterWallet(bot.characterID)?.balance) || 0;
     const hull = operations.nextShipUpgrade(bot, "security", { skipDoctrine: true });
     if (hull && balance >= Number(hull.minBalance) && !upgradeCoolingDown(last)) {
-      const marketStationID = planDirectorUpgradeStation(bot, hull, operations);
-      if (marketStationID === null) return null;
-      return { kind: "upgrade", role: "security", rung: hull, marketStationID };
+      return planDirectorUpgradeAssignment(bot, hull, operations, "security", { rung: hull });
     }
   } catch (_) { /* nothing fits */ }
   return null;
@@ -2674,7 +2731,7 @@ function lastResortEnabled() {
 }
 
 function chooseLastResortAssignment(bot, operations, context = {}) {
-  if (!lastResortEnabled()) return null;
+  if (context.waitingForUpgrade || !lastResortEnabled()) return null;
   const fits = (role) => { try { return operations.hasRoleShipFit(bot, role) === true; } catch (_) { return false; } };
   if (fighterOnly(bot)) {
     if (bot.specialty === "sovereignty") return null;
@@ -2708,9 +2765,11 @@ function chooseLastResortAssignment(bot, operations, context = {}) {
 
 // The first kind of work in the pilot's order that has a job for it.
 function chooseByWorkOrder(workOrder, tried, bot, options, context) {
+  pendingLocalUpgrades.delete(bot);
   for (const kind of workOrder) {
     if (tried.includes(kind)) continue;
     const assignment = tryWorkKind(kind, bot, options, context);
+    if (pendingLocalUpgrades.has(bot)) return null;
     if (assignment) return assignment;
   }
   return tried.includes("mining") || fighterOnly(bot) ? null : chooseMiningAssignment(bot, options);
@@ -2775,6 +2834,7 @@ function tryWorkKind(kind, bot, options, context) {
       case "exploration": {
         if (options.prioritizeHeadquarters) return null;
         const ship = explorationShipStep(bot, context && context.operations);
+        if (pendingLocalUpgrades.has(bot)) return null;
         if (ship) return ship;
         const plan = require("./playerBotExplorationRuntime").chooseExploration(bot);
         return plan ? { kind: "explore", plan } : null;
@@ -3243,9 +3303,11 @@ async function runDirectorInternal(bots = [], options = {}) {
     budget,
     canStart: (candidate) => candidate.hasActiveSlot || summary.active < capacityState.assignmentLimit,
     startRecovery: (candidate) => {
+      if (assignedFitPending(candidate.bot.characterID)) return { success: false, deferred: true };
       const recovery = operationRuntime.startCapsuleRecovery(candidate.bot.characterName, {
         autonomous: true,
-        planMarketStation: (targetBot, targetRung) => planDirectorUpgradeStation(targetBot, targetRung, operationRuntime),
+        planMarketStation: (targetBot, targetRung, planOptions) =>
+          planDirectorUpgradeStation(targetBot, targetRung, operationRuntime, planOptions),
       });
       // Recovery has to wait: the capsule still leaves space.
       if ((!recovery || recovery.success !== true) && typeof operationRuntime.shelterCapsule === "function") {
@@ -3343,9 +3405,11 @@ async function runDirectorInternal(bots = [], options = {}) {
     if (!canYieldDockedWorkForCoreInstall(operation, character)) continue;
     const corePlan = findCoreInstallPlan(structureRuntime, bot);
     const maintenancePlan = corePlan ? null : structureRuntime.findStructureMaintenancePlan(bot);
+    pendingLocalUpgrades.delete(bot);
     const maintenanceAssignment = chooseStructureMaintenanceAssignment(
       bot, maintenancePlan, operationRuntime,
     );
+    if (pendingLocalUpgrades.has(bot)) continue;
     const headquartersNeeded = !corePlan && !maintenanceAssignment &&
       structureRuntime.isMissingCorporationHeadquarters?.(bot) === true &&
       structureRuntime.getHeadquartersPriority?.(bot) === 0 &&
@@ -3491,6 +3555,7 @@ async function runDirectorInternal(bots = [], options = {}) {
     const systemID = botSystemIDs.get(Number(bot.characterID)) || 0;
     const autonomousSystemLimit = BOT_CAPACITY.getMaxAutonomousBotsPerSystem();
     const humanControlled = humanControlledBotIDs.has(Number(bot.characterID));
+    pendingLocalUpgrades.delete(bot);
     const residentCount = systemID ? rosterSystemCounts.get(systemID) || 0 : 0;
     // The per-system limit protects loaded systems: pilots out of sight are
     // data and load nothing, so it applies only where a player could see
@@ -3515,6 +3580,7 @@ async function runDirectorInternal(bots = [], options = {}) {
     const structureMaintenanceAssignment = chooseStructureMaintenanceAssignment(
       bot, rawStructureMaintenancePlan, operationRuntime,
     );
+    if (pendingLocalUpgrades.has(bot)) { skipped(bot, "waiting for ship-market planning"); continue; }
     const structureMaintenancePlan = structureMaintenanceAssignment?.kind === "structure-service-provision"
       ? structureMaintenanceAssignment.plan
       : rawStructureMaintenancePlan;
@@ -3587,6 +3653,7 @@ async function runDirectorInternal(bots = [], options = {}) {
       : courier
         ? { kind: "alliance-courier", contractID: Number(courier.contract.contractID) }
         : order ? chooseOrderAssignment(bot, order) : null);
+    if (pendingLocalUpgrades.has(bot)) { skipped(bot, "waiting for ship-market planning"); continue; }
     let industryReviewFallback = false;
     if (industryCycleReview && assignment && assignment.kind === "order-build") {
       // Preserve the unresolved cycle and leave this order unclaimed so a
@@ -3600,6 +3667,7 @@ async function runDirectorInternal(bots = [], options = {}) {
       // guarded against replacement and ambiguous market actions are not retried.
       order = null;
       assignment = chooseIndustryReviewFallback(bot, { skipColony: true });
+      if (pendingLocalUpgrades.has(bot)) { skipped(bot, "waiting for ship-market planning"); continue; }
       industryReviewFallback = canBypassIndustryReview;
     }
     if (order && !assignment) {
@@ -3641,12 +3709,15 @@ async function runDirectorInternal(bots = [], options = {}) {
       allowTerritorialMining: true,
       noJobReasons,
     });
+    if (pendingLocalUpgrades.has(bot)) { skipped(bot, "waiting for ship-market planning"); continue; }
     if (!assignment && options.fallback === true && !humanControlled) assignment = chooseFallbackAssignment(bot, operationRuntime);
     if (!assignment && options.fallback === true && !humanControlled && !hasReviewCycleLock) {
       assignment = chooseLastResortAssignment(bot, operationRuntime, {
+        waitingForUpgrade: pendingLocalUpgrades.has(bot),
         missionAllowed: !overSystemLimit && (!liveMission || (activeAgentMissions < maxAgentMissions && summary["agent-mission"] < 4)),
       });
     }
+    if (pendingLocalUpgrades.has(bot)) { skipped(bot, "waiting for ship-market planning"); continue; }
     const colonySetupLimit = getMaxConcurrentColonySetups();
     let colonyMarketCapacityBlocked = null;
     let upgradeMarketCapacityBlocked = null;
@@ -3768,6 +3839,7 @@ async function runDirectorInternal(bots = [], options = {}) {
         }
       }
     }
+    if (pendingLocalUpgrades.has(bot)) { skipped(bot, "waiting for ship-market planning"); continue; }
     // Nothing found: a job from the pilot's own trade (Luna, 2026-12-06:
     // the floor must hold; half the director's tries came back empty).
     if (!assignment && !humanControlled) {
@@ -3810,6 +3882,7 @@ async function runDirectorInternal(bots = [], options = {}) {
             const roster = Array.isArray(options.allBots) ? options.allBots.length : 0;
             const room = exploration.enabled() && (!roster || exploration.activeTrips() < Math.ceil(roster * fallbackExploreShare()));
             const ship = room ? explorationShipStep(bot, operationRuntime) : null;
+            if (pendingLocalUpgrades.has(bot)) break;
             const plan = room && !ship ? exploration.chooseExploration(bot, { ordered: true }) : null;
             picked = ship || (plan ? { kind: "explore", plan } : null);
           } catch (_) { picked = null; }
@@ -3818,10 +3891,12 @@ async function runDirectorInternal(bots = [], options = {}) {
           // A colony the planner just failed to place is not retried here.
           if (picked && picked.kind === "colony" && colonyQueueReason) picked = null;
         }
+        if (pendingLocalUpgrades.has(bot)) break;
         noteFallback(kind, Boolean(picked));
         if (picked) { assignment = picked; break; }
       }
     }
+    if (pendingLocalUpgrades.has(bot)) { skipped(bot, "waiting for ship-market planning"); continue; }
     const postCapacitySystemCount = (overSystemLimit || !assignment) && residentOverLimit ? residentCount : 0;
     if (postCapacitySystemCount > 0) await budget.checkpoint();
     const desiredAssignment = choosePostCapacityAssignment(
@@ -3879,10 +3954,12 @@ async function runDirectorInternal(bots = [], options = {}) {
         ? "crowded system, all relocation slots in use" : `at work capacity (${assignment.kind})`);
       continue;
     }
-    assignmentAttempts += 1;
     if (["combat", "agent-mission", "sovereignty"].includes(assignment.kind)) {
       await budget.waitFor("rearm", () => maybeRearmDockedBot(bot, now));
     }
+    // Recheck after the last yield, before any order, purchase or cooldown.
+    if (assignedFitPending(bot.characterID)) { skipped(bot, "fleet commander assigned a saved fit"); continue; }
+    assignmentAttempts += 1;
     let result = assignment.kind === "order-courier"
       ? require("./playerBotOperationRuntime").startFulfill(bot.characterName, assignment.order)
       : assignment.kind === "order-build"
@@ -3940,6 +4017,7 @@ async function runDirectorInternal(bots = [], options = {}) {
       ? require("./playerBotOperationRuntime").startShipUpgrade(bot.characterName,
         assignment.role || (["security", "piracy", "sovereignty"].includes(bot.specialty) ? bot.specialty : "mining"),
         { autonomous: true, marketStationID: assignment.marketStationID,
+          marketPlan: assignment.marketPlan,
           ...(assignment.rung ? { rung: assignment.rung } : {}),
           ...((industryReviewFallback || canBypassIndustryReview) ? { industryReviewFallback: true } : {}),
           ...(assignment.warMobilizationSupportID ? {
@@ -4037,8 +4115,10 @@ async function runDirectorInternal(bots = [], options = {}) {
         result = operationRuntime.startShipUpgrade(bot.characterName, "mining", {
           autonomous: true,
           marketStationID: fallback.marketStationID,
+          marketPlan: fallback.marketPlan,
         });
       }
+      if (pendingLocalUpgrades.has(bot)) { skipped(bot, "waiting for ship-market planning"); continue; }
       if (fallback && result && result.success) {
         assignment = fallback;
         require("../../utils/logger").info(
@@ -4054,6 +4134,7 @@ async function runDirectorInternal(bots = [], options = {}) {
         }
       }
     }
+    if (result?.deferredUpgradeMarket) { skipped(bot, result.message); continue; }
     const entry = { ...getBotDirectorAssignment(bot.characterID) };
     entry.lastAssignedAt = now;
     entry.lastAssignment = assignment.kind;
@@ -4326,7 +4407,8 @@ module.exports = {
   clearAssignmentCooldowns,
   forgetRemovedPilotDirectorState,
   _testing: { maybeRearmDockedBot, chooseNakedShipRefitAssignment, dockedRearmCooldown, minerPatrolSystem, chooseRearmAssignment, readyCurrentShip, freeCombatShip, readyShipTried, readyShipRunning, freeShipGiven, readyPace, readinessSlot, chooseDowntimeAssignment, fighterOnly, saveState, saveStateDurable, flushDirectorTableDurable, industryCoolingDown, marketOrderCapacityCoolingDown, emptySaleCoolingDown, upgradeCoolingDown, combatCoolingDown, countProductiveBots, onlineHumanCorporationIDs,
-    chooseAssignment, chooseMiningAssignment, isFiniteDestinationWork, countBotRosterBySystem, applyRelocationReservations,
+    chooseAssignment, chooseMiningAssignment, pendingLocalUpgrades, chooseByWorkOrder,
+    isFiniteDestinationWork, countBotRosterBySystem, applyRelocationReservations,
     chooseStructureMaintenanceAssignment,
     choosePostCapacityAssignment, findRelocationStation, selectWorkToPause, getCapacityWorkEntries,
     countActiveCapacityRelocations, canAssignAtCapacity,

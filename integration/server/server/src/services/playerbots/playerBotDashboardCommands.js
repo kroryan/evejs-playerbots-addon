@@ -86,7 +86,13 @@ function createDashboardCommands(deps = {}) {
         const requested = String(args.role || "").toLowerCase();
         const specialty = String(bot.specialty || "").toLowerCase();
         const role = UPGRADE_ROLES.has(requested) ? requested : UPGRADE_ROLES.has(specialty) ? specialty : "mining";
-        return operations().startShipUpgrade(name, role, { force: args.force === true });
+        // Both the drawer and bulk command delegate station choice. Keep
+        // arbitrary request fields out of the operation's options.
+        const hasDestination = [args.station, args.stationID, args.marketStationID, args.destinationStationID].some(positive);
+        return operations().startShipUpgrade(name, role, {
+          force: args.force === true,
+          ...(!hasDestination ? { dashboardUpgrade: true } : {}),
+        });
       }
       default:
         return { success: false, message: `Unknown pilot action: ${action}.` };

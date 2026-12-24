@@ -133,6 +133,17 @@ function readCharacter(characterID) {
 
 let repository = null;
 const doctrines = new Map();
+// Derived from persisted player directives, never a timer or a pilot lock.
+// The first roster reconciliation can be later than the duty's first step.
+const savedFitCommanders = new Map(); // FC -> last confirmed selection if membership reads fail
+function rememberDoctrine(doctrine) {
+  doctrines.set(doctrine.commanderID, doctrine);
+  if (doctrine.active && !doctrine.autonomous && positive(doctrine.fits[doctrine.fleetType])) {
+    currentFitMembers(doctrine);
+  } else {
+    savedFitCommanders.delete(doctrine.commanderID);
+  }
+}
 let doctrinesLoaded = false;
 let storeOverride = null;
 
@@ -187,7 +198,7 @@ function loadDoctrines() {
     for (const [key, wrapper] of Object.entries(rows)) {
       if (!key.startsWith(DOCTRINE_PREFIX) || !wrapper || !wrapper.playerBotFleetDoctrine) continue;
       const doctrine = normalizeDoctrine(wrapper.playerBotFleetDoctrine);
-      if (doctrine) doctrines.set(doctrine.commanderID, doctrine);
+      if (doctrine) rememberDoctrine(doctrine);
     }
   } catch (error) {
     warn(`could not read saved fleet settings: ${error.message}`);
@@ -196,15 +207,18 @@ function loadDoctrines() {
 
 function saveDoctrine(doctrine) {
   doctrine.updatedAt = new Date().toISOString();
-  doctrines.set(doctrine.commanderID, doctrine);
   // Fleets the bots formed live only as long as the fleet; never stored.
-  if (doctrine.autonomous) return doctrine;
+  if (doctrine.autonomous) {
+    rememberDoctrine(doctrine);
+    return doctrine;
+  }
   const repo = getRepo();
   const result = repo.write(TABLE, `/${DOCTRINE_PREFIX}${doctrine.commanderID}`, {
     playerBotFleetDoctrine: { ...doctrine, fits: { ...doctrine.fits }, fitSpend: { ...doctrine.fitSpend }, botIDs: doctrine.botIDs ? [...doctrine.botIDs] : null },
   });
   if (result && result.success === false) throw new Error(result.errorMsg || "PLAYERBOT_FLEET_SETTINGS_WRITE_FAILED");
   flushFleetDoctrineTable(repo);
+  rememberDoctrine(doctrine);
   return doctrine;
 }
 
@@ -552,17 +566,65 @@ function recentThreat(characterID) {
   return entry.attackerEntityID;
 }
 
+// Only a selected member of the current FC's fleet can be reserved. A
+// persisted doctrine alone must never hold a pilot after leaving or swapping
+// fleets. This check neither schedules work nor reads an operation record.
+function hasAssignedFleetFit(characterID) {
+  loadDoctrines();
+  if (!savedFitCommanders.size) return false;
+  const id = positive(characterID);
+  try {
+    const fleet = id && deps.fleetRuntime().getMemberFleetForCharacter(id);
+    if (!fleet) return false;
+    const commanderID = commanderOfFleet(fleet);
+    if (id === commanderID || !savedFitCommanders.has(commanderID) ||
+        !fleet.members.has(commanderID)) return false;
+    const doctrine = doctrines.get(commanderID);
+    if (!doctrine.cap) return (!doctrine.botIDs || doctrine.botIDs.includes(id)) && isBotID(id);
+    return selectedBots(doctrine, fleet).includes(id);
+  } catch (_) {
+    for (const members of savedFitCommanders.values()) if (members.has(id)) return true;
+    return false;
+  }
+}
+
+function currentFitMembers(doctrine) {
+  const id = doctrine.commanderID;
+  try {
+    const fleet = fleetOfCommander(id);
+    savedFitCommanders.set(id, new Set(fleet ? selectedBots(doctrine, fleet) : []));
+  } catch (_) {
+    if (!savedFitCommanders.has(id)) savedFitCommanders.set(id, new Set());
+  }
+  return savedFitCommanders.get(id);
+}
+
+// Take one bounded roster snapshot for a batch, not a full scan per pilot.
+function assignedFleetFitIDs() {
+  loadDoctrines();
+  const ids = new Set();
+  for (const commanderID of savedFitCommanders.keys()) {
+    for (const id of currentFitMembers(doctrines.get(commanderID))) ids.add(id);
+  }
+  return ids;
+}
+
 // Bots on fleet duty, for the connection plan: they stay online with their FC.
 function enrolledIDs() {
   loadDoctrines();
   if (!timer && ([...doctrines.values()].some((doctrine) => doctrine.active) || botFleetSettings().enabled)) ensureTimer();
-  return [...enrolled.keys()];
+  if (!savedFitCommanders.size) return [...enrolled.keys()];
+  const ids = assignedFleetFitIDs();
+  for (const [id, commanderID] of enrolled) if (!savedFitCommanders.has(commanderID)) ids.add(id);
+  return [...ids];
 }
 
 function isEnrolled(characterID) {
   loadDoctrines();
   if (!timer && ([...doctrines.values()].some((doctrine) => doctrine.active) || botFleetSettings().enabled)) ensureTimer();
-  return enrolled.has(positive(characterID));
+  const id = positive(characterID);
+  const previous = enrolled.get(id);
+  return Boolean(previous && !savedFitCommanders.has(previous)) || hasAssignedFleetFit(id);
 }
 
 // On duty in a fleet a person leads (always flown live); a bot-led fleet's
@@ -570,7 +632,7 @@ function isEnrolled(characterID) {
 function isEnrolledInPersonFleet(characterID) {
   if (!isEnrolled(characterID)) return false;
   const doctrine = doctrines.get(positive(enrolled.get(positive(characterID))));
-  return !(doctrine && doctrine.autonomous === true);
+  return !(doctrine && doctrine.autonomous === true) || hasAssignedFleetFit(characterID);
 }
 
 // -------------------------------------------------------- bot-led fleets
@@ -1224,8 +1286,11 @@ function reconcile() {
       if (!doctrine.active) continue;
       anyActive = true;
       const fleet = fleetOfCommander(doctrine.commanderID);
-      if (!fleet) continue;
-      for (const botID of selectedBots(doctrine, fleet)) next.set(botID, doctrine.commanderID);
+      const selected = fleet ? selectedBots(doctrine, fleet) : [];
+      if (savedFitCommanders.has(doctrine.commanderID)) {
+        savedFitCommanders.set(doctrine.commanderID, new Set(selected));
+      }
+      for (const botID of selected) next.set(botID, doctrine.commanderID);
     }
     enrolled = next;
     for (const [botID, commanderID] of next) {
@@ -3143,6 +3208,8 @@ module.exports = {
   commanderShouldWait,
   getDoctrine,
   enrolledIDs,
+  hasAssignedFleetFit,
+  assignedFleetFitIDs,
   getOverview,
   isEnrolled,
   noteIncomingThreat,
@@ -3184,6 +3251,7 @@ module.exports = {
       botFleets.clear();
       lastBotFleetFormAtMs = 0;
       doctrines.clear();
+      savedFitCommanders.clear();
       doctrinesLoaded = false;
       members.clear();
       threats.clear();

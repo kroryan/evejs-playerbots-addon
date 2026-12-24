@@ -570,7 +570,17 @@ test("exploration: Sisters of EVE ships with analyzers, mostly Asteros", () => {
   assert.match(gm, /role === "exploration"\) \{\n[^\n]*\n\s*index = roll < 70 \? 0 : ladder\.length - 1;/);
   const director = fs.readFileSync(path.join(dir, "playerBotDirectorRuntime.js"), "utf8");
   assert.match(director, /const ship = explorationShipStep\(bot, context && context\.operations\);/);
-  assert.match(director, /role: "exploration", rung: hull/);
+  // Check the assignment itself even when station selection is delegated.
+  const { fixture, HQ } = require("./local-market-fixture.cjs");
+  const f = fixture();
+  const operations = { ...f.ops, hasRoleShipFit: () => false };
+  const assignment = f.director.explorationShipStep(f.bot, operations);
+  assert.equal(assignment.kind, "upgrade");
+  assert.equal(assignment.role, "exploration");
+  assert.equal(assignment.rung, f.rung);
+  assert.equal(assignment.marketStationID, HQ);
+  operations.hasRoleShipFit = () => true;
+  assert.equal(f.director.explorationShipStep(f.bot, operations), null);
 });
 
 test("exploration: the right tools open more containers", () => {

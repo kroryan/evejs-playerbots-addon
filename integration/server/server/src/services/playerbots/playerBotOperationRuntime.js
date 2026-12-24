@@ -512,6 +512,9 @@ function prepareSaveOperation(operation, options = {}) {
     }
   }
   const savedRecord = writeOperationRecord(operation, options);
+  if (localUpgradeWaits.size && (terminal || previousID !== nextID)) {
+    localUpgradeWaits.delete(Number(operation.characterID));
+  }
   if (terminal) {
     try {
       if (archiveOperation(operation, options)) historyDirty = true;
@@ -3828,9 +3831,26 @@ function resolveRefitRungForHull(role, hullTypeID) {
   return resolved;
 }
 
-function collectOnShipPartCounts(bot, rung) {
+// A fitted utility charge (e.g. a script) is not spare cargo.
+function isLoadedWeaponCharge(item, fitting) {
+  const flag = Number(item.flagID);
+  return flag >= 27 && flag <= 34 && fitting.isFittedChargeItem(item);
+}
+
+function upgradeCargoUnits(bot, shipID, typeID, savedAmmo = false) {
+  if (!shipID) return 0;
+  const store = require("../inventory/itemStore");
+  const fitting = require("../fitting/liveFittingState");
+  const inventory = getInventory();
+  return listItemsAtLocation(store, bot.characterID, shipID, null, typeID)
+    .filter(item => Number(item.typeID) === Number(typeID) && (item.flagID === store.ITEM_FLAGS.CARGO_HOLD ||
+      (savedAmmo ? fitting.isFittedChargeItem(item) : isLoadedWeaponCharge(item, fitting))))
+    .reduce((total, item) => total + inventory.unitsOf(item), 0);
+}
+
+function collectOnShipPartCounts(bot, rung, activeShip = null) {
   const counts = new Map();
-  const char = getCharacterRecord(bot && bot.characterID) || {};
+  const char = activeShip || getCharacterRecord(bot && bot.characterID) || {};
   const shipID = normalizePositiveInteger(char.shipID);
   if (!shipID || normalizePositiveInteger(char.shipTypeID) !== normalizePositiveInteger(rung && rung.hullTypeID)) {
     return counts;
@@ -3856,19 +3876,19 @@ function collectOnShipPartCounts(bot, rung) {
     } else if (flagID === itemStore.ITEM_FLAGS.DRONE_BAY ||
         flagID === itemStore.ITEM_FLAGS.FIGHTER_BAY ||
         flagID === itemStore.ITEM_FLAGS.CARGO_HOLD ||
-        (flagID >= 27 && flagID <= 34 && Number(item.categoryID) === 8)) {
+        isLoadedWeaponCharge(item, fitting)) {
       counts.set(typeID, (counts.get(typeID) || 0) + inventory.unitsOf(item));
     }
   }
   return counts;
 }
 
-function computeReplenishLocalCoverage(bot, rung, stationID) {
+function computeReplenishLocalCoverage(bot, rung, stationID, shipCounts = null) {
   const needs = getUpgradePackageNeeds(rung);
   if (!needs.length) {
     return { totalMissingAfterShip: 0, totalMissingAfterHangar: 0, totalLocalHangarUsable: 0, allCoveredLocally: true, missingNeeds: [] };
   }
-  const onShip = collectOnShipPartCounts(bot, rung);
+  const onShip = shipCounts || collectOnShipPartCounts(bot, rung);
   const inventory = getInventory();
   const sid = normalizePositiveInteger(stationID);
   let totalMissingAfterShip = 0;
@@ -3994,7 +4014,7 @@ function fitLocalHangarPartsInPlace(operation, bot, stationID) {
     if (id && q > 0) cargoNeed.set(id, (cargoNeed.get(id) || 0) + q);
   }
   for (const [tid, count] of cargoNeed) {
-    let missing = Math.max(0, count - inventory.countCargo(bot, tid));
+    let missing = Math.max(0, count - upgradeCargoUnits(bot, shipID, tid));
     for (const stack of inventory.listHangar(bot, sid, tid)) {
       if (!missing) break;
       try {
@@ -4539,7 +4559,7 @@ function hasSkills(bot, requiredSkills = []) {
 
 const UPGRADE_PACKAGE_BUDGET_MARGIN = 1.2;
 
-function getRequiredUpgradeBalance(rung, _bot = null, _preferredStationID = 0, planningOnly = false) {
+function getRequiredUpgradeBalance(rung, _bot = null, _preferredStationID = 0, planningOnly = false, estimate = null) {
   if (_bot && typeof skillCompatibleUpgradeRung === "function") rung = skillCompatibleUpgradeRung(_bot, rung);
   const isReplenish = Boolean(rung && rung.replenishOnly === true);
   const baseMin = isReplenish ? 0 : Math.max(0, Number(rung && rung.minBalance) || 0);
@@ -4550,28 +4570,16 @@ function getRequiredUpgradeBalance(rung, _bot = null, _preferredStationID = 0, p
     : (resolveShipLadderRung(rung) || rung);
   const needs = getUpgradePackageNeeds(resolved);
   if (!needs.length) return baseMin;
-  const ownedForReplenish = new Map();
-  if (isReplenish && _bot && typeof collectOnShipPartCounts === "function") {
-    try {
-      const onShip = collectOnShipPartCounts(_bot, resolved);
-      for (const [tid, count] of onShip) ownedForReplenish.set(tid, (ownedForReplenish.get(tid) || 0) + count);
-      const char = getCharacterRecord(_bot.characterID) || {};
-      const dockedStationID = normalizePositiveInteger(char.stationID || char.structureID);
-      const preferredID = normalizePositiveInteger(_preferredStationID);
-      const inv = getInventory();
-      const checkedStations = new Set();
-      for (const sid of [dockedStationID, preferredID]) {
-        if (!sid || checkedStations.has(sid)) continue;
-        checkedStations.add(sid);
-        for (const { typeID } of needs) {
-          const tid = Number(typeID) || 0;
-          if (!tid) continue;
-          const hCount = Math.max(0, Number(inv.countHangar(_bot, sid, tid)) || 0);
-          if (hCount > 0) ownedForReplenish.set(tid, (ownedForReplenish.get(tid) || 0) + hCount);
-        }
-      }
-    } catch (_) { /* fall back to full package cost */ }
+  let missing = needs;
+  if (isReplenish && _bot) {
+    const char = getCharacterRecord(_bot.characterID) || {};
+    // Until goods are actually loaded, a different hangar cannot fund this purchase.
+    const station = normalizePositiveInteger(_preferredStationID) ||
+      normalizePositiveInteger(char.stationID || char.structureID);
+    missing = computeReplenishLocalCoverage(_bot, resolved, station, estimate?.onShip).missingNeeds;
   }
+  if (estimate) estimate.missing = missing;
+  if (!missing.length) return baseMin;
   let economy = null;
   let trade = null;
   let registry = null;
@@ -4584,10 +4592,9 @@ function getRequiredUpgradeBalance(rung, _bot = null, _preferredStationID = 0, p
     if (!planningPrices) return Infinity; // never confuse pending with affordable
   }
   let totalFairCost = 0;
-  for (const { typeID, quantity } of needs) {
+  for (const { typeID, quantity } of missing) {
     const numericTypeID = Number(typeID) || 0;
-    const rawQty = Math.max(1, Math.trunc(Number(quantity) || 1));
-    const qty = isReplenish ? Math.max(0, rawQty - (Number(ownedForReplenish.get(numericTypeID)) || 0)) : rawQty;
+    const qty = Math.max(1, Math.trunc(Number(quantity) || 1));
     if (numericTypeID <= 0 || qty <= 0) continue;
     let unitFairPrice = 0;
     if (planningPrices) {
@@ -4615,8 +4622,10 @@ function getRequiredUpgradeBalance(rung, _bot = null, _preferredStationID = 0, p
         unitFairPrice = 0;
       }
     }
-    if (unitFairPrice > 0) {
+    if (Number.isFinite(unitFairPrice) && unitFairPrice > 0) {
       totalFairCost += unitFairPrice * qty * UPGRADE_PACKAGE_BUDGET_MARGIN;
+    } else if (estimate) {
+      estimate.unpriced = true;
     }
   }
   return Math.max(baseMin, Math.ceil(totalFairCost));
@@ -5053,7 +5062,24 @@ function nextShipUpgrade(bot, role = "mining", options = {}) {
       for (const item of cargo) cargoCounts.set(Number(item.typeID), (cargoCounts.get(Number(item.typeID)) || 0) + getInventory().unitsOf(item));
       const requiredCargo = new Map();
       for (const typeID of currentRung.cargoTypeIDs || []) requiredCargo.set(typeID, (requiredCargo.get(typeID) || 0) + 1);
-      const missingCargo = [...requiredCargo].some(([typeID, count]) => (cargoCounts.get(typeID) || 0) < count) || Boolean(typeof fitDoctrines === "function" && fitDoctrines()?.needsReplenishment(bot, currentRung, shipID));
+      let missingCargo = [...requiredCargo].some(([typeID, count]) => (cargoCounts.get(typeID) || 0) < count);
+      if (!missingCargo && typeof fitDoctrines === "function" && fitDoctrines()?.needsReplenishment(bot, currentRung, shipID)) {
+        // A low reserve can be a full load in the high slots (Porpoise bursts).
+        // Recheck only a triggered order. Missing fighters still require their own bay.
+        for (const item of fitted) {
+          if (!isLoadedWeaponCharge(item, liveFitting)) continue;
+          const id = Number(item.typeID);
+          cargoCounts.set(id, (cargoCounts.get(id) || 0) + getInventory().unitsOf(item));
+        }
+        const { cargoTypeIDs, fitCargoPlan, fighterTypeIDs } = currentRung;
+        missingCargo = getUpgradePackageNeeds({ cargoTypeIDs, fitCargoPlan })
+          .some(({ typeID, quantity }) => (cargoCounts.get(typeID) || 0) < quantity);
+        if (!missingCargo && fighterTypeIDs?.length) {
+          const bay = listItemsAtLocation(itemStore, bot.characterID, shipID, itemStore.ITEM_FLAGS.FIGHTER_BAY);
+          missingCargo = getUpgradePackageNeeds({ fighterTypeIDs }).some(({ typeID, quantity }) =>
+            bay.reduce((n, item) => n + (Number(item.typeID) === typeID ? getInventory().unitsOf(item) : 0), 0) < quantity);
+        }
+      }
       const bay = typeof listItemsAtLocation === "function"
         ? listItemsAtLocation(itemStore, bot.characterID, shipID, itemStore.ITEM_FLAGS.DRONE_BAY)
         : itemStore.listCharacterItems(bot.characterID, { locationID: shipID, flagID: itemStore.ITEM_FLAGS.DRONE_BAY });
@@ -5091,8 +5117,13 @@ function startCombatReplenishment(combatOperation, bot) {
   const balance = Math.max(0, Number(wallet && wallet.balance) || 0);
   if (!balance) return null;
 
-  const upgrade = buildCombatReplenishmentOperation(combatOperation, bot, rung,
-    findUpgradeMarketStation(bot, rung), balance);
+  const marketStationID = findUpgradeMarketStation(bot, rung, null, {
+    autonomous: combatOperation.autonomous === true,
+    sourceOperation: combatOperation,
+    maxSpend: balance,
+  });
+  if (!marketStationID) return null;
+  const upgrade = buildCombatReplenishmentOperation(combatOperation, bot, rung, marketStationID, balance);
   record(upgrade, `Replacing missing combat-fit parts for ${upgrade.resumeCombat.siteLabel || "the active anomaly"}; the original site will resume after fitting.`);
   (typeof saveOperationAsyncFlush === "function" ? saveOperationAsyncFlush : saveOperation)(upgrade);
   return upgrade;
@@ -5172,6 +5203,271 @@ function getUpgradePackageNeeds(rung) {
   return [...counts].map(([typeID, quantity]) => ({ typeID, quantity }));
 }
 
+// Only the additional, station-specific snapshots have a deadline. The
+// original market snapshot must still be ready before falling back.
+const LOCAL_UPGRADE_WAIT_MS = 45_000;
+// With a 30s director retry, 900 distinct quantities can require 23 waves
+// of 40 admissions. Allow two more passes without flooding the shared queue.
+const LOCAL_UPGRADE_ADMISSION_MS = 750_000;
+const localUpgradeWaits = new Map();
+// The economy queue also serves colony, pricing and other strategic work.
+// Limit outstanding local packages (including the matching original quote)
+// to 40 of its 64 slots. Abandoned requests age out without another timer.
+const pendingLocalQuotes = new Map();
+// An earlier pilot can finish a key and release its slot before another
+// pilot in the same pass gets to read it. Let that pilot consult the shared
+// cache even at capacity. Never cache prices or permissions here.
+const readyLocalQuoteKeys = new Map();
+function requestLocalUpgradeQuote(economy, key, needs) {
+  const now = Date.now();
+  while (pendingLocalQuotes.size) {
+    const [oldest, since] = pendingLocalQuotes.entries().next().value;
+    if (now - since < LOCAL_UPGRADE_WAIT_MS) break;
+    pendingLocalQuotes.delete(oldest);
+  }
+  if (pendingLocalQuotes.size >= 40 && !pendingLocalQuotes.has(key) &&
+      !(readyLocalQuoteKeys.get(key) > now)) return undefined;
+  const rows = economy.getUpgradePlanningCandidates(needs);
+  if (Array.isArray(rows)) {
+    pendingLocalQuotes.delete(key);
+    readyLocalQuoteKeys.delete(key);
+    if (readyLocalQuoteKeys.size >= 128) readyLocalQuoteKeys.delete(readyLocalQuoteKeys.keys().next().value);
+    // A quote may outlive its reference. Permit a cache lookup on later
+    // director passes while that reference is warming again.
+    readyLocalQuoteKeys.set(key, now + LOCAL_UPGRADE_WAIT_MS);
+  } else if (!pendingLocalQuotes.has(key)) {
+    readyLocalQuoteKeys.delete(key);
+    pendingLocalQuotes.set(key, now);
+  }
+  return rows;
+}
+
+function localUpgradePending(characterID, target, submitted, now = Date.now()) {
+  const prior = localUpgradeWaits.get(characterID);
+  if (prior && prior.target === target) {
+    if (submitted && prior.requestedAt == null) prior.requestedAt = now;
+    return now - prior.since < LOCAL_UPGRADE_ADMISSION_MS &&
+      (prior.requestedAt == null || now - prior.requestedAt < LOCAL_UPGRADE_WAIT_MS);
+  }
+  localUpgradeWaits.delete(characterID);
+  while (localUpgradeWaits.size) {
+    const [oldest, entry] = localUpgradeWaits.entries().next().value;
+    if (localUpgradeWaits.size < 4096 && now - entry.since < 2 * LOCAL_UPGRADE_ADMISSION_MS) break;
+    localUpgradeWaits.delete(oldest);
+  }
+  localUpgradeWaits.set(characterID, { target, since: now, requestedAt: submitted ? now : null });
+  return true;
+}
+
+// Station selection is the only delegated part of a dashboard order.
+// Replanning requires the explicit origin on the persisted operation.
+function dashboardUpgradeSelection(rung, options) {
+  if (!rung || options.dashboardUpgrade !== true || options.autonomous === true ||
+      options.rung || options.marketStationID || options.sourceOperation || options.fleetDutyCommanderID ||
+      options.capsuleRecovery || options.warMobilizationSupportID || rung.fleetDutyCommanderID ||
+      rung.resumeCombat || rung.capsuleRecovery || rung.warMobilizationSupportID) return false;
+  if (options.planning === true) {
+    return options.autonomous === false && rung.kind === "upgrade" && Boolean(rung.operationID) &&
+      rung.autonomous === false && rung.dashboardUpgrade === true;
+  }
+  return !rung.kind && !rung.operationID && !rung.marketStationID && rung.autonomous !== true;
+}
+
+// Private to the initial selection in startSavedFitting. Never put this
+// permission on an operation or infer it from a fitting or a fleet ID.
+const SAVED_FIT_MARKET = Symbol("saved-fit-market");
+
+// Read-only planning identity. Do not create an actor session for market checks.
+function upgradeAccessSession(characterID, corporationID, allianceID, shipTypeID) {
+  return {
+    characterID, charID: characterID, charid: characterID,
+    corporationID, corpid: corporationID, allianceID, allianceid: allianceID,
+    shipTypeID, isGM: false, role: 0n,
+  };
+}
+
+function localUpgradeIdentity(bot, char, rung, options) {
+  const dashboard = dashboardUpgradeSelection(rung, options);
+  const savedFit = options.purpose === SAVED_FIT_MARKET;
+  if (!rung || (!dashboard && !savedFit && (options.autonomous !== true || rung.autonomous === false || rung.dashboardUpgrade === true)) ||
+      options.humanControlled || options.fleetDutyCommanderID || (rung.kind && rung.kind !== "upgrade") ||
+      rung.fleetDutyCommanderID || rung.capital || rung.modulesInTransit || Number(rung.sourceStationID) > 0 ||
+      rung.pending || rung.pendingBuyOrder || Number(rung.spent) > 0 || Number(rung.newShipID) > 0) return null;
+  const characterID = normalizePositiveInteger(bot && bot.characterID);
+  const corporationID = normalizePositiveInteger(char.corporationID);
+  const allianceID = normalizePositiveInteger(char.allianceID);
+  const systemID = normalizePositiveInteger(char.solarSystemID);
+  const shipTypeID = normalizePositiveInteger(char.shipTypeID);
+  const hullTypeID = normalizePositiveInteger(rung.hullTypeID);
+  // peekCharacterRecord is indexed by characterID; raw records can omit it.
+  if (!characterID || (char.characterID != null && Number(char.characterID) !== characterID) || !corporationID ||
+      !systemID || !shipTypeID || !hullTypeID || !normalizePositiveInteger(char.shipID) ||
+      (rung.replenishOnly && shipTypeID !== hullTypeID) ||
+      (bot.corporationID && Number(bot.corporationID) !== corporationID)) return null;
+  for (const source of [rung.kind || rung.operationID ? rung : null, options.sourceOperation, rung.resumeCombat]) {
+    if (source && ((source.autonomous !== true && !(dashboard && source === rung)) || source.fleetDutyCommanderID ||
+        Number(source.characterID) !== characterID ||
+        (source.corporationID && Number(source.corporationID) !== corporationID))) return null;
+  }
+  try {
+    const security = worldData.getSolarSystemByID(systemID)?.security;
+    if (!Number.isFinite(security) || security > 0) return null;
+    const registry = require("../inventory/itemTypeRegistry");
+    const ships = [...new Set([shipTypeID, hullTypeID])];
+    for (const id of ships) {
+      const type = registry.resolveItemByTypeID(id);
+      if (!normalizePositiveInteger(type?.groupID) || isRestrictedCapitalHull(id) ||
+          SUPER_CAPITAL_GROUPS_FALLBACK.has(Number(type.groupID))) return null;
+    }
+    // A player may explicitly order this fit from the fleet itself. Fleet
+    // membership still protects the pilot from automatic reassignment.
+    if (!savedFit && require("./playerBotCapacityRuntime").getHumanControlledBotIDs([bot]).has(characterID)) return null;
+    const session = upgradeAccessSession(characterID, corporationID, allianceID, shipTypeID);
+    return { session, ships, systemID };
+  } catch (_) { return null; }
+}
+
+function localUpgradeAccess(identity, stationID) {
+  try {
+    const { session, ships, systemID } = identity;
+    const state = require("../structure/structureState");
+    const structure = state.getStructureByID(stationID, { refresh: false });
+    if (!structure || Number(structure.structureID || structure.itemID) !== stationID ||
+        Number(structure.solarSystemID) !== systemID ||
+        Number(structure.ownerCorpID || structure.ownerID) !== session.corporationID ||
+        structure.destroyedAt || structure.unanchoring || structure.dockable !== true ||
+        state.isDockingServiceOnline(structure) !== true) return false;
+    for (const shipTypeID of ships) {
+      if (state.hasStructureOneWayUndockRestriction(structure, shipTypeID) !== false) return false;
+      const access = state.canCharacterDockAtStructure(session, structure, { shipTypeID, ignoreRestrictions: false });
+      if (access?.success !== true || access.data?.oneWayUndock || access.data?.bypassed) return false;
+    }
+    const { STRUCTURE_SERVICE_ID } = require("../structure/structureConstants");
+    return require("../structure/structurePayloads")
+      .characterHasStructureService(session, structure, STRUCTURE_SERVICE_ID.MARKET) === true;
+  } catch (_) { return false; }
+}
+
+// Distinguish a denied structure from one that merely lost local priority.
+// A failed read must never authorize abandoning an existing route.
+function refillBerthAccess(stationID, char, bot, needsMarket) {
+  if (stationID < 1_000_000_000) return canShipDockAtStationID(stationID, char.shipTypeID, bot);
+  const state = require("../structure/structureState");
+  const structure = state.getStructureByID(stationID, { refresh: false });
+  if (!structure || structure.destroyedAt || structure.unanchoring || structure.dockable === false ||
+      state.isDockingServiceOnline(structure) === false) return false;
+  const session = upgradeAccessSession(Number(bot.characterID), Number(char.corporationID),
+    Number(char.allianceID) || 0, Number(char.shipTypeID));
+  const dock = state.canCharacterDockAtStructure(session, structure, { shipTypeID: session.shipTypeID, ignoreRestrictions: false });
+  if (dock?.success === false || dock?.data?.oneWayUndock) return false;
+  if (dock?.success !== true || dock.data?.bypassed) return null;
+  if (!needsMarket) return true;
+  const { STRUCTURE_SERVICE_ID } = require("../structure/structureConstants");
+  return require("../structure/structurePayloads").characterHasStructureService(session, structure, STRUCTURE_SERVICE_ID.MARKET);
+}
+
+function normalizedUpgradeNeeds(needs) {
+  // getUpgradePackageNeeds already aggregates repeated modules and cargo.
+  return needs.filter(({ typeID, quantity }) => Number.isSafeInteger(typeID) && typeID > 0 &&
+    Number.isSafeInteger(quantity) && quantity > 0).sort((a, b) => a.typeID - b.typeID);
+}
+
+function prepareUpgradeMarketNeeds(bot, rung, options = {}) {
+  const resolvedRung = skillCompatibleUpgradeRung(bot, rung);
+  const char = getCharacterRecord(bot && bot.characterID) || {};
+  const dockedAt = normalizePositiveInteger(char.stationID || char.structureID);
+  const identity = localUpgradeIdentity(bot, char, resolvedRung, options);
+  const fullNeeds = getUpgradePackageNeeds(resolvedRung);
+  const replenish = resolvedRung?.replenishOnly === true;
+  let onShip = replenish && (dockedAt || identity) ? collectOnShipPartCounts(bot, resolvedRung) : null;
+  const coverage = onShip ? computeReplenishLocalCoverage(bot, resolvedRung, dockedAt, onShip) : null;
+  // Other markets keep their previous policy (full package in space).
+  const originalNeeds = dockedAt && coverage ? coverage.missingNeeds : fullNeeds;
+  const effectiveNeeds = normalizedUpgradeNeeds(coverage ? coverage.missingNeeds : fullNeeds);
+  const needsAt = (stationID) => {
+    if (!replenish || stationID === dockedAt) return effectiveNeeds;
+    // In space the old selector quotes a full package. For an actual route
+    // change, credit the same ship at both berths without creating a session.
+    onShip ??= collectOnShipPartCounts(bot, resolvedRung);
+    try {
+      return normalizedUpgradeNeeds(computeReplenishLocalCoverage(bot, resolvedRung, stationID, onShip).missingNeeds);
+    } catch (_) {
+      return normalizedUpgradeNeeds(computeReplenishLocalCoverage(bot, resolvedRung, 0, onShip).missingNeeds);
+    }
+  };
+  return {
+    char, resolvedRung, identity, dockedAt, fullNeeds, originalNeeds, effectiveNeeds, needsAt,
+    precomputedNeedsKey: JSON.stringify(effectiveNeeds),
+  };
+}
+
+function upgradeQuoteCents(row) {
+  if (row?.complete !== true || !Number.isFinite(row.estimatedCost) || row.estimatedCost <= 0) return 0;
+  const cents = Math.round(row.estimatedCost * 100);
+  return Number.isSafeInteger(cents) ? cents : 0;
+}
+
+// An operator command must return synchronously. When the worker's reference
+// is cold, use the same scalar seed/Jita prices as the upgrade budget. An
+// unresolved scalar must not let an expensive hub set the local price ceiling.
+function operatorUpgradePrices(economy, needs) {
+  const prices = new Map();
+  try {
+    for (const { typeID } of needs) {
+      const price = economy.getSeedReferencePrice(typeID) || economy.getJitaReferencePrice(typeID);
+      if (!Number.isFinite(price) || price <= 0) return null;
+      prices.set(typeID, price);
+    }
+  } catch (_) { return null; }
+  return prices;
+}
+
+function localUpgradeReference(bot, prices, needs, candidates) {
+  if (prices && needs.every(({ typeID }) => Number.isFinite(prices.get(typeID)) && prices.get(typeID) > 0)) {
+    const sum = needs.reduce((total, { typeID, quantity }) => total + prices.get(typeID) * quantity, 0);
+    if (Number.isSafeInteger(Math.round(sum * 100)) && sum >= 0.01) return Math.round(sum * 100);
+  }
+  const hub = Number(hubStationFor(bot));
+  const quotes = new Map();
+  for (const row of candidates) {
+    const cents = upgradeQuoteCents(row);
+    const id = Number(row.stationID);
+    if (!id || !cents || quotes.has(id)) continue;
+    if (id === hub) return cents;
+    if (id >= 1_000_000_000) continue;
+    const station = worldData.getStationByID(id);
+    const security = station && worldData.getSolarSystemByID(station.solarSystemID)?.security;
+    if (Number.isFinite(security) && security >= 0.45) quotes.set(id, cents);
+  }
+  const sorted = [...quotes.values()].sort((a, b) => a - b);
+  if (sorted.length < 3) return prices === null ? null : 0;
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function affordableLocalUpgrade(bot, rung, options, cost) {
+  try {
+    const balance = require("../account/walletState").getCharacterWallet(bot.characterID)?.balance;
+    if (balance == null || !Number.isFinite(Number(balance)) || Math.round(Number(balance) * 100) < cost) return false;
+    if (rung.kind === "upgrade" && rung.maxSpend == null) return false;
+    for (const limit of [rung.maxSpend, options.maxSpend]) {
+      if (limit === undefined) continue;
+      const remaining = Number(limit) - Number(rung.spent ?? 0);
+      if (!Number.isFinite(remaining) || Math.round(remaining * 100) < cost) return false;
+    }
+    return true;
+  } catch (_) { return false; }
+}
+
+function* localUpgradeStations(identity, dockedAt) {
+  if (dockedAt && localUpgradeAccess(identity, dockedAt)) yield dockedAt;
+  let home;
+  try { home = require("./playerBotHomeBaseRuntime").getHomeBase(identity.session.corporationID); }
+  catch (_) { return; }
+  const id = normalizePositiveInteger(home?.stationID);
+  if (id && id !== dockedAt && Number(home.systemID) === identity.systemID && localUpgradeAccess(identity, id)) yield id;
+}
+
 // A pilot in a capsule takes the nearest market that sells the whole
 // package, at any security: a pod has nothing to lose, and the high-sec-only
 // rule sent pods from null-sec on 20-jump trips while the pilot sat idle.
@@ -5198,11 +5494,61 @@ function findCapsuleRecoveryStation(bot, rung) {
   return best ? best.stationID : 0;
 }
 
-function findUpgradeMarketStation(bot, rungOrOperation, precomputedCandidates = null) {
+function findUpgradeMarketStation(bot, rungOrOperation, precomputedCandidates = null, options = {}) {
+  const characterID = Number(bot && bot.characterID);
+  const target = String(rungOrOperation?.operationID || "") + "/" + Number(rungOrOperation?.hullTypeID);
+  // Manual and unrelated synchronous selectors also run for this pilot.
+  // They neither own nor reset the director's pending upgrade deadline.
+  const ownsWait = options.planning === true && (options.autonomous === true || dashboardUpgradeSelection(rungOrOperation, options)) &&
+    (!rungOrOperation?.kind || rungOrOperation.kind === "upgrade");
+  const finish = (stationID) => {
+    if (ownsWait) localUpgradeWaits.delete(characterID);
+    return stationID;
+  };
   const corpHangarStationID = Number(rungOrOperation && rungOrOperation.corpHangarStationID) || 0;
-  if (corpHangarStationID && corpHangarStationID === Number(rungOrOperation.marketStationID)) return corpHangarStationID;
-  const resolvedRung = typeof skillCompatibleUpgradeRung === "function" ? skillCompatibleUpgradeRung(bot, rungOrOperation) : rungOrOperation;
-  const char = getCharacterRecord(bot && bot.characterID) || {};
+  if (corpHangarStationID && corpHangarStationID === Number(rungOrOperation.marketStationID)) return finish(corpHangarStationID);
+  if (options.planning && options.humanControlled && rungOrOperation.kind === "upgrade" &&
+      rungOrOperation.replenishOnly && rungOrOperation.marketStationID) {
+    return finish(rungOrOperation.marketStationID);
+  }
+  const prepared = prepareUpgradeMarketNeeds(bot, rungOrOperation, options);
+  const { resolvedRung, char, dockedAt, fullNeeds, originalNeeds: needs, identity } = prepared;
+  // Ordinary changes need full coverage. If the old berth is unusable,
+  // allow an affordable partial supply through the existing fallback path.
+  const checkedDestination = (id, rows) => {
+    const previous = Number(rungOrOperation.marketStationID);
+    if (!options.planning || rungOrOperation.kind !== "upgrade" || !previous || previous === id ||
+        !resolvedRung.replenishOnly || rungOrOperation.sourceStationID || rungOrOperation.modulesInTransit ||
+        rungOrOperation.corporationKit || rungOrOperation.kitReturnStationID) return id;
+    if (!char.shipID || Number(char.shipTypeID) !== targetHullTypeID) return previous;
+    try {
+      const missing = prepared.needsAt(id);
+      if (!id || refillBerthAccess(id, char, bot, missing.length > 0) !== true) return previous;
+      if (!missing.length) return id;
+      const row = rows.find(candidate => Number(candidate.stationID) === id);
+      const cost = Math.round(row?.estimatedCost * 100);
+      if (!Number.isSafeInteger(cost) || cost <= 0 ||
+          !affordableLocalUpgrade(bot, rungOrOperation, options, cost)) return previous;
+      const quoted = new Map(needs.map(item => [Number(item.typeID), item.quantity]));
+      if (row.complete && missing.every(item => quoted.get(item.typeID) >= item.quantity)) return id;
+      if (previous < 1_000_000_000) return previous;
+      // The worker reports aggregate units. Prove at least one offered unit
+      // belongs to a type still missing after crediting the new hangar.
+      for (const item of missing) quoted.delete(item.typeID);
+      const alreadyCovered = [...quoted.values()].reduce((sum, qty) => sum + qty, 0);
+      if (!(row.coverage > alreadyCovered)) return previous;
+      const needsMarket = prepared.needsAt(previous).length > 0;
+      return refillBerthAccess(previous, char, bot, needsMarket) === false ? id : previous;
+    } catch (_) { return previous; }
+  };
+  const plan = options.marketPlan;
+  if (plan && identity) {
+    plan.identity = JSON.stringify([characterID, char.shipID, char.shipTypeID, char.corporationID,
+      char.allianceID, char.solarSystemID, dockedAt, resolvedRung.hullTypeID,
+      resolvedRung.replenishOnly === true, normalizedUpgradeNeeds(fullNeeds), prepared.effectiveNeeds]);
+  }
+  if (ownsWait && (!identity || localUpgradeWaits.get(characterID)?.target !== target)) localUpgradeWaits.delete(characterID);
+  if (dockedAt && resolvedRung?.replenishOnly && !needs.length) return finish(dockedAt);
   const activeShipTypeID = normalizePositiveInteger(char.shipTypeID || (bot && bot.shipTypeID));
   const targetHullTypeID = normalizePositiveInteger(resolvedRung && resolvedRung.hullTypeID);
   const capitalRestricted = typeof isRestrictedCapitalHull === "function" && (
@@ -5215,27 +5561,103 @@ function findUpgradeMarketStation(bot, rungOrOperation, precomputedCandidates = 
     }
     return hubStationFor(bot);
   };
-  let needs = getUpgradePackageNeeds(resolvedRung);
-  if (resolvedRung && resolvedRung.replenishOnly === true && typeof computeReplenishLocalCoverage === "function") {
-    const dockedAt = normalizePositiveInteger(char.stationID || char.structureID);
-    if (dockedAt > 0) {
-      const localCov = computeReplenishLocalCoverage(bot, resolvedRung, dockedAt);
-      if (localCov.allCoveredLocally) return dockedAt;
-      if (localCov.missingNeeds.length) needs = localCov.missingNeeds;
+  const economy = require("./playerBotEconomyRuntime");
+  const snapshots = new Map();
+  if (Array.isArray(precomputedCandidates)) {
+    if (options.precomputedNeedsKey) {
+      if (options.precomputedNeedsKey === prepared.precomputedNeedsKey) {
+        snapshots.set(options.precomputedNeedsKey, precomputedCandidates);
+      } else if (options.planning && prepared.effectiveNeeds.length) {
+        // Never commit a different request in a stale prefetch's turn.
+        try { economy.getUpgradePlanningCandidates(prepared.effectiveNeeds); } catch (_) { /* retry */ }
+        return null;
+      }
+    } else if (JSON.stringify(needs) === JSON.stringify(getUpgradePackageNeeds(rungOrOperation))) {
+      snapshots.set(JSON.stringify(normalizedUpgradeNeeds(needs)), precomputedCandidates);
     }
   }
-  if (precomputedCandidates && JSON.stringify(needs) !== JSON.stringify(getUpgradePackageNeeds(rungOrOperation))) precomputedCandidates = null;
-  if (!needs.length) return fallbackHub();
+  const quote = (requested, local = false) => {
+    const key = JSON.stringify(normalizedUpgradeNeeds(requested));
+    if (!snapshots.has(key)) {
+      let rows;
+      if (options.planning === true) {
+        try {
+          rows = local
+            ? requestLocalUpgradeQuote(economy, key, requested)
+            : economy.getUpgradePlanningCandidates(requested);
+        } catch (_) { rows = null; }
+        // Admission was denied before consulting the economy. The original
+        // planner must be able to request this same key after the deadline.
+        if (local && rows === undefined) return undefined;
+      } else {
+        rows = economy.findSellStationsForPackage(requested);
+      }
+      snapshots.set(key, Array.isArray(rows) ? rows : null);
+    }
+    return snapshots.get(key);
+  };
   const shipForDock = activeShipTypeID || targetHullTypeID;
-  // The corporation's own market at home first, when it has the whole fit.
-  try {
-    const home = require("./playerBotCorpMarketRuntime").stocks(bot, needs, precomputedCandidates);
-    if (home && canShipDockAtStationID(home, shipForDock, bot) &&
-        (!capitalRestricted || stationSecurityOf(home) < 0.45)) return home;
-  } catch (_) { /* the hubs */ }
-  const economy = require("./playerBotEconomyRuntime");
-  const candidates = precomputedCandidates || economy.findSellStationsForPackage(needs);
-  if (!candidates.length) return fallbackHub();
+  // Preserve registered corporation/alliance precedence. Without a registered
+  // station there is no need to prefetch the full package just to test it.
+  if (needs.length && (!identity || prepared.effectiveNeeds.length)) {
+    try {
+      const markets = require("./playerBotCorpMarketRuntime");
+      if (!identity || typeof markets.stationFor !== "function" || markets.stationFor(bot)) {
+        const rows = quote(needs);
+        if (rows === null) return null;
+        const home = markets.stocks(bot, needs, rows);
+        if (home && canShipDockAtStationID(home, shipForDock, bot) &&
+            (!capitalRestricted || stationSecurityOf(home) < 0.45)) return finish(checkedDestination(home, rows));
+      }
+    } catch (_) { /* unregistered or unavailable */ }
+  }
+  if (identity && !options.skipLocal) {
+    let prices;
+    for (const stationID of localUpgradeStations(identity, dockedAt)) {
+      const missing = prepared.needsAt(stationID);
+      if (!missing.length) return finish(stationID);
+      if (prices === undefined) {
+        try { prices = economy.getPlanningReferencePrices(fullNeeds.map(({ typeID }) => typeID)) || null; }
+        catch (_) { prices = null; }
+      }
+      const rows = quote(missing, true);
+      // A failed synchronous fit quote cannot be retried by the director.
+      if (rows == null && options.purpose === SAVED_FIT_MARKET) return null;
+      const cost = upgradeQuoteCents(rows?.find(row => Number(row.stationID) === stationID));
+      if (rows && (!cost || !affordableLocalUpgrade(bot, resolvedRung, options, cost))) continue;
+      // A cold reference is not a missing price. Otherwise a costly hub
+      // could authorize an overpayment just before the real quote arrives.
+      let referencePrices = prices;
+      if (prices === null && !options.planning &&
+          (options.dashboardUpgrade === true || options.purpose === SAVED_FIT_MARKET)) {
+        referencePrices = operatorUpgradePrices(economy, missing);
+        if (!referencePrices) continue;
+        if (options.purpose === SAVED_FIT_MARKET) prices = referencePrices;
+      }
+      const reference = rows && (referencePrices === null && options.planning
+        ? null : localUpgradeReference(bot, referencePrices, missing, rows));
+      if (rows == null || (reference === null && options.planning)) {
+        if (localUpgradePending(characterID, target, rows !== undefined)) return null;
+        if (rungOrOperation.kind === "upgrade") return finish(rungOrOperation.marketStationID);
+        if (plan) plan.timedOut = true;
+        break;
+      }
+      if (cost * 5 > reference * 6) continue;
+      if (plan) {
+        plan.localCost = cost;
+        plan.localNeedsKey = JSON.stringify(missing);
+      }
+      return finish(stationID);
+    }
+  }
+  // No purchase is required. In space, wait for an eligible berth or the
+  // existing recovery action instead of opening a zero-cost shopping trip.
+  if (identity && !prepared.effectiveNeeds.length) return finish(Number(rungOrOperation.marketStationID) || 0);
+  if (!needs.length) return finish(fallbackHub());
+  const candidates = quote(needs);
+  if (candidates === null) return null;
+  if (ownsWait) localUpgradeWaits.delete(characterID);
+  if (!candidates.length) return checkedDestination(fallbackHub(), candidates);
   // Partial regional supply must not hide a complete Jita package. Route
   // safety is checked before preferring a complete regional station or hub.
   const ownHub = capitalRestricted ? 0 : (Number(hubStationFor(bot)) || 0);
@@ -5276,7 +5698,7 @@ function findUpgradeMarketStation(bot, rungOrOperation, precomputedCandidates = 
     )) continue;
     routeCandidates.push({ ...candidate, hops: Number(route.hops) || 0 });
   }
-  if (!capitalRestricted && routeCandidates.some((candidate) => candidate.stationID === ownHub && candidate.complete)) return ownHub;
+  if (!capitalRestricted && routeCandidates.some((candidate) => candidate.stationID === ownHub && candidate.complete)) return checkedDestination(ownHub, candidates);
   routeCandidates.sort((left, right) =>
     Number(right.complete) - Number(left.complete) ||
     Number(left.isJita) - Number(right.isJita) ||
@@ -5285,7 +5707,7 @@ function findUpgradeMarketStation(bot, rungOrOperation, precomputedCandidates = 
     right.security - left.security ||
     left.estimatedCost - right.estimatedCost ||
     left.stationID - right.stationID);
-  return Number(routeCandidates[0] && routeCandidates[0].stationID) || fallbackHub();
+  return checkedDestination(Number(routeCandidates[0] && routeCandidates[0].stationID) || fallbackHub(), candidates);
 }
 
 function retargetUnpurchasedUpgrade(characterID, stationID) {
@@ -5324,6 +5746,12 @@ function queueUpgradeForMarketCapacity(characterID, reason, retryAfterAtMs = Dat
   const id = normalizePositiveInteger(characterID);
   if (!id || runningBots.has(id)) return { success: false, reason: "action-in-progress" };
   const operation = getOperation(id);
+  // A dashboard order may have committed a buy or locked a source before
+  // the wallet projection catches up. Capacity must not cancel either one.
+  if (operation?.dashboardUpgrade === true && operation.autonomous === false &&
+      (operation.pendingBuyOrder || Number(operation.sourceStationID) > 0)) {
+    return { success: false, reason: "upgrade-not-queueable" };
+  }
   if (!operation || operation.kind !== "upgrade" || !ACTIVE_STATUSES.has(operation.status) ||
       operation.pending || Number(operation.spent) > 0 || Number(operation.newShipID) > 0 ||
       operation.modulesInTransit || !["to-market", "buy"].includes(operation.stage)) {
@@ -5668,18 +6096,21 @@ function getRoleShipFitProfile(bot, role) {
   };
 }
 
-function maybeRaiseAutonomousUpgradeSpendCap(operation, bot, stationID, additionalNeededSpend) {
+function maybeRaiseAutonomousUpgradeSpendCap(operation, bot, stationID, additionalNeededSpend, onShip) {
   if (!operation || operation.kind !== "upgrade" || operation.autonomous !== true ||
       operation.explicitMaxSpend === true || operation.warMobilizationSupportID) {
     return;
   }
   const walletBalance = Number(require("../account/walletState").getCharacterWallet(bot.characterID)?.balance) || 0;
   if (!(walletBalance >= additionalNeededSpend)) return;
-  const packageSpec = operation.replenishOnly === true && !operation.resumeCombat && Number(operation.spent) > 0
-    ? { ...operation, replenishOnly: false }
-    : operation;
-  const fairPackageCeiling = getRequiredUpgradeBalance(packageSpec, bot, stationID);
-  const verifiedCeiling = Math.max(Number(operation.maxSpend) || 0, fairPackageCeiling);
+  const spent = Number(operation.spent) || 0;
+  const refill = operation.replenishOnly === true && !operation.resumeCombat && !operation.capsuleRecovery;
+  if (refill && Number(operation.maxSpend) - spent >= additionalNeededSpend) return;
+  // A refill estimate excludes goods already bought. A new ship estimate already includes them.
+  const estimate = { onShip };
+  const fair = getRequiredUpgradeBalance(operation, bot, stationID, false, estimate);
+  if (refill && estimate.unpriced) return;
+  const verifiedCeiling = Math.max(Number(operation.maxSpend) || 0, fair + (refill ? spent : 0));
   const maxAffordable = (Number(operation.spent) || 0) + walletBalance;
   const targetCap = Math.round(Math.min(maxAffordable, verifiedCeiling) * 100) / 100;
   if (targetCap > (Number(operation.maxSpend) || 0)) {
@@ -5687,7 +6118,7 @@ function maybeRaiseAutonomousUpgradeSpendCap(operation, bot, stationID, addition
   }
 }
 
-async function buyUnits(operation, bot, typeID, needed, stationID = operation.marketStationID) {
+async function buyUnits(operation, bot, typeID, needed, stationID = operation.marketStationID, onShip = null) {
   const trade = require("./playerBotTradeRuntime");
   const economy = require("./playerBotEconomyRuntime");
   if (typeof economy.isJitaStation === "function" && economy.isJitaStation(stationID)) {
@@ -5722,7 +6153,7 @@ async function buyUnits(operation, bot, typeID, needed, stationID = operation.ma
     };
   }
   const price = quote.bestAsk.price;
-  if (typeof maybeRaiseAutonomousUpgradeSpendCap === "function") maybeRaiseAutonomousUpgradeSpendCap(operation, bot, stationID, price * needed);
+  if (typeof maybeRaiseAutonomousUpgradeSpendCap === "function") maybeRaiseAutonomousUpgradeSpendCap(operation, bot, stationID, price * needed, onShip);
   const remaining = operation.maxSpend - operation.spent;
   const quantity = Math.min(needed, quote.bestAsk.quantity, Math.floor((remaining + 0.0001) / price));
   if (quantity <= 0) return { error: `The ${operation.maxSpend.toFixed(2)} ISK limit does not cover ${typeID} at ${price.toFixed(2)} ISK per unit.` };
@@ -6013,7 +6444,19 @@ async function advanceUpgrade(operation, bot) {
     return await (typeof blockDurable === "function" ? blockDurable : block)(operation, "review", "A purchase was not confirmed after a restart; check the hangar and wallet before resuming the operation.");
   }
   migrateLegacyDominixFit(operation);
+  const savedAmmoTypes = operation.kind === "fit"
+    ? new Set((operation.fitCargoPlan || []).filter(entry => entry.ammunition === true).map(entry => Number(entry.typeID)))
+    : null;
+  // Before boarding, cargo in the previous hull cannot satisfy the order.
+  // A retry after boarding must count charges in both the hold and the guns.
+  const roundsOnTarget = typeID => upgradeCargoUnits(bot,
+    normalizePositiveInteger(operation.newShipID || operation.targetShipID), typeID, true);
   if (operation.kind === "upgrade") {
+    const target = Number(operation.newShipID || operation.targetShipID);
+    if (target && operation.replenishOnly && ["to-market", "board"].includes(operation.stage) &&
+        Number(getSpace().getActorSession(bot)?.shipID) !== target) {
+      return await blockDurable(operation, "holding", "The replenishment ship is no longer active.");
+    }
     const slotError = upgradeSlotError(operation);
     if (slotError) return await (typeof blockDurable === "function" ? blockDurable : block)(operation, "blocked", slotError);
     // A purchase trip that makes no progress (same stage, same system) for an
@@ -6046,7 +6489,7 @@ async function advanceUpgrade(operation, bot) {
   // A capsule-recovery or security upgrade can already be active when the
   // corporation receives its first-war grant. Extend its existing spend cap
   // once, using the normal stipend reservation, so it can finish its fit.
-  if (operation.role === "security" && !operation.warMobilizationSupportID) {
+  if (operation.role === "security" && !operation.warMobilizationSupportID && !operation.explicitMaxSpend) {
     const support = require("./playerBotWarMobilizationRuntime").getCombatUpgradeSupport(bot);
     const balance = Number(require("../account/walletState").getCharacterWallet(bot.characterID)?.balance) || 0;
     const existingRemaining = Math.max(0, (Number(operation.maxSpend) || 0) - (Number(operation.spent) || 0));
@@ -6073,8 +6516,11 @@ async function advanceUpgrade(operation, bot) {
           Number(operation.localPartsFittedAtStationID || 0) !== localDockedAt) {
         operation.localPartsFittedAtStationID = localDockedAt;
         const localFitted = fitLocalHangarPartsInPlace(operation, bot, localDockedAt);
-        const postCov = computeReplenishLocalCoverage(bot, operation, localDockedAt);
-        if (postCov.allCoveredLocally) {
+        const active = getSpace().getActorSession(bot);
+        const sameStation = Number(active?.stationID || active?.structureID) === localDockedAt;
+        if (sameStation && active.shipID && Number(active.shipTypeID) === Number(operation.hullTypeID) &&
+            computeReplenishLocalCoverage(bot, operation, localDockedAt,
+              collectOnShipPartCounts(bot, operation, active)).allCoveredLocally) {
           operation.marketStationID = localDockedAt;
           operation.stage = "board";
           record(operation, `Fitted ${localFitted} owned part(s) from local hangar at ${localDockedAt}; all parts covered locally with zero travel.`);
@@ -6196,61 +6642,33 @@ async function advanceUpgrade(operation, bot) {
       saveOperation(operation);
     }
     const kitNeeds = getUpgradePackageNeeds({ ...operation, replenishOnly: true });
-    const onShipCounts = new Map();
+    let onShipCounts = null;
     if (operation.replenishOnly) {
+      const active = getSpace().getActorSession(bot);
+      const expected = Number(operation.newShipID || operation.targetShipID);
+      if (!active?.shipID || Number(active.shipTypeID) !== Number(operation.hullTypeID) ||
+          (expected && expected !== Number(active.shipID))) {
+        return await blockDurable(operation, "holding", "The replenishment ship is no longer active.");
+      }
       const replenishedTypes = new Set([...(operation.moduleTypeIDs || []), ...(operation.droneTypeIDs || []), ...(operation.fighterTypeIDs || [])].map(Number));
       for (const typeID of replenishedTypes) {
         const unloaded = inventory.unloadCargo(bot, typeID);
         if (!unloaded.success || inventory.countCargo(bot, typeID) > 0) {
-          return await (typeof blockDurable === "function" ? blockDurable : block)(operation, "holding", `Could not move carried replacement part ${typeID} into the station hangar.`);
+          return await blockDurable(operation, operation.kind === "upgrade" ? "blocked" : "holding",
+            `Could not move carried replacement part ${typeID} into the station hangar.`);
         }
       }
-      const shipID = Number(getSpace().getActorSession(bot).shipID) || 0;
-      const fitting = require("../fitting/liveFittingState");
-      for (const item of itemStore.listCharacterItems(bot.characterID, { locationID: shipID })) {
-        if (!fitting.isFittedModuleItem(item)) continue;
-        const typeID = Number(item.typeID) || 0;
-        // A fitted market variant (bought instead of the template module)
-        // counts for the planned base module, never re-bought on restock.
-        const planned = typeID
-          ? (operation.moduleTypeIDs || []).map(Number).find((base) => isFitVariantMatch(base, typeID))
-          : 0;
-        if (planned) {
-          onShipCounts.set(planned, (onShipCounts.get(planned) || 0) + 1);
-        }
-      }
-      for (const item of itemStore.listCharacterItems(bot.characterID, {
-        locationID: shipID,
-        flagID: itemStore.ITEM_FLAGS.DRONE_BAY,
-      })) {
-        const typeID = Number(item.typeID) || 0;
-        if (typeID && (operation.droneTypeIDs || []).map(Number).includes(typeID)) {
-          onShipCounts.set(typeID, (onShipCounts.get(typeID) || 0) + inventory.unitsOf(item));
-        }
-      }
-      for (const item of itemStore.listCharacterItems(bot.characterID, {
-        locationID: shipID,
-        flagID: itemStore.ITEM_FLAGS.FIGHTER_BAY,
-      })) {
-        const typeID = Number(item.typeID) || 0;
-        if (typeID && (operation.fighterTypeIDs || []).map(Number).includes(typeID)) {
-          onShipCounts.set(typeID, (onShipCounts.get(typeID) || 0) + inventory.unitsOf(item));
-        }
-      }
+      onShipCounts = collectOnShipPartCounts(bot, operation, active);
     }
     const needs = [
       ...(!operation.replenishOnly ? [[operation.hullTypeID, 1]] : []),
       ...(!operation.kitReturnStationID ? kitNeeds.map(({ typeID, quantity }) => [Number(typeID), quantity]) : []),
     ];
     for (const [typeID, count] of needs) {
-      const cargoOwned = ((operation.cargoTypeIDs || []).map(Number).includes(Number(typeID)) ||
-        (operation.fitCargoPlan || []).some((entry) => Number(entry.typeID) === Number(typeID)))
-        ? inventory.countCargo(bot, typeID)
-        : 0;
-      const have = inventory.countHangar(bot, station, typeID) +
-        (Number(onShipCounts.get(Number(typeID))) || 0) + cargoOwned;
+      const aboard = savedAmmoTypes?.has(typeID) ? roundsOnTarget(typeID) : onShipCounts?.get(typeID) || 0;
+      const have = inventory.countHangar(bot, station, typeID) + aboard;
       if (have >= count) continue;
-      const result = await buyUnits(operation, bot, typeID, count - have, station);
+      const result = await buyUnits(operation, bot, typeID, count - have, station, onShipCounts);
       if (result.review) return await (typeof blockDurable === "function" ? blockDurable : block)(operation, "review", result.review);
       if ((result.unavailable || result.sourceAvailable) && Number(result.sourceStationID) > 0) {
         const sourceStationID = Number(result.sourceStationID);
@@ -6476,6 +6894,13 @@ async function advanceUpgrade(operation, bot) {
   if (operation.stage === "fit") {
     const session = getSpace().getActorSession(bot);
     const failFit = (status, reason) => failSavedFitting(operation, bot, status, reason, itemStore);
+    if (savedAmmoTypes?.size && Number(session.shipID) !== Number(operation.newShipID || operation.targetShipID)) {
+      return failFit("blocked", "The saved fitting's target ship is no longer active.");
+    }
+    const expected = Number(operation.newShipID || operation.targetShipID);
+    if (operation.kind === "upgrade" && expected && Number(session.shipID) !== expected) {
+      return failFit("holding", "The target ship is no longer active.");
+    }
     const legacyFitError = reconcileDominixMidSlots(operation, bot, session);
     if (legacyFitError) return failFit("holding", legacyFitError);
     const shipID = Number(session.shipID) || 0;
@@ -6666,51 +7091,48 @@ async function advanceUpgrade(operation, bot) {
       requiredDrones.set(Number(typeID), (requiredDrones.get(Number(typeID)) || 0) + 1);
     }
     const droneBayReconcile = inventory.unloadExcessDroneBay(bot, requiredDrones);
-    if (!droneBayReconcile.success) return failFit("holding", droneBayReconcile.message);
-    for (const [typeID, count] of requiredDrones) {
-      const bay = itemStore.listCharacterItems(bot.characterID, {
-        locationID: shipID,
-        flagID: itemStore.ITEM_FLAGS.DRONE_BAY,
-      });
-      const existing = bay.filter((item) => Number(item.typeID) === Number(typeID))
-        .reduce((total, item) => total + inventory.unitsOf(item), 0);
-      let missing = Math.max(0, count - existing);
-      for (const stack of inventory.listHangar(bot, operation.marketStationID, typeID)) {
-        if (!missing) break;
-        const loaded = inventory.loadToDroneBay(bot, stack.itemID, missing);
-        if (!loaded.success) return failFit("holding", `Could not load drone ${typeID} into the ship bay: ${loaded.message}`);
-        missing -= Number(loaded.moved) || 0;
-      }
-      const finalBayCount = itemStore.listCharacterItems(bot.characterID, {
-        locationID: shipID,
-        flagID: itemStore.ITEM_FLAGS.DRONE_BAY,
-      }).filter((item) => Number(item.typeID) === Number(typeID))
-        .reduce((total, item) => total + inventory.unitsOf(item), 0);
-      if (finalBayCount < count) return failFit("holding", `The ship has ${finalBayCount}/${count} combat drones of type ${typeID}.`);
-    }
+    const refill = operation.kind === "upgrade" && operation.replenishOnly;
+    const bayFailure = refill ? "blocked" : "holding";
+    if (!droneBayReconcile.success) return failFit(bayFailure, droneBayReconcile.message);
     const requiredFighters = new Map();
     for (const typeID of operation.fighterTypeIDs || []) {
       requiredFighters.set(Number(typeID), (requiredFighters.get(Number(typeID)) || 0) + 1);
     }
-    for (const [typeID, count] of requiredFighters) {
-      const bay = itemStore.listCharacterItems(bot.characterID, {
-        locationID: shipID,
-        flagID: itemStore.ITEM_FLAGS.FIGHTER_BAY,
-      });
-      let missing = Math.max(0, count - bay.filter((item) => Number(item.typeID) === Number(typeID))
-        .reduce((total, item) => total + inventory.unitsOf(item), 0));
-      for (const stack of inventory.listHangar(bot, operation.marketStationID, typeID)) {
-        if (!missing) break;
-        const loaded = inventory.loadToFighterBay(bot, stack.itemID, missing);
-        if (!loaded.success) return failFit("holding", `Could not load fighter ${typeID} into the ship bay: ${loaded.message}`);
-        missing -= Number(loaded.moved) || 0;
+    for (const [required, flagID, load, label] of [
+      [requiredDrones, itemStore.ITEM_FLAGS.DRONE_BAY, inventory.loadToDroneBay, "combat drones"],
+      [requiredFighters, itemStore.ITEM_FLAGS.FIGHTER_BAY, inventory.loadToFighterBay, "fighters"],
+    ]) {
+      for (const [typeID, count] of required) {
+        const inBay = () => itemStore.listCharacterItems(bot.characterID, { locationID: shipID, flagID })
+          .filter(item => Number(item.typeID) === typeID)
+          .reduce((total, item) => total + inventory.unitsOf(item), 0);
+        let missing = count - inBay();
+        if (missing <= 0) continue;
+        // A locally covered refill can go straight to board, skipping the buy-stage unload.
+        if (refill && inventory.countCargo(bot, typeID) > 0) {
+          const moved = inventory.unloadCargo(bot, typeID);
+          if (!moved.success || inventory.countCargo(bot, typeID) > 0) {
+            return failFit("blocked", `Could not unload ${label} of type ${typeID} for fitting.`);
+          }
+        }
+        for (const stack of inventory.listHangar(bot, operation.marketStationID, typeID)) {
+          if (missing <= 0) break;
+          let loaded;
+          try {
+            loaded = load(bot, stack.itemID, missing);
+          } catch (error) {
+            // The native broker throws on bay capacity rejection instead of returning success:false.
+            if (!refill || !operation.resumeCombat) throw error;
+            const reason = getSpace().describeError(error);
+            if (reason !== "NotEnoughDroneBaySpace" && reason !== "NotEnoughFighterBaySpace") throw error;
+            return failFit("blocked", `Could not load ${label} of type ${typeID}: ${reason}`);
+          }
+          if (!loaded.success) return failFit(bayFailure, `Could not load ${label} of type ${typeID}: ${loaded.message}`);
+          missing -= Number(loaded.moved) || 0;
+        }
+        const actual = inBay();
+        if (actual < count) return failFit(bayFailure, `The ship has ${actual}/${count} ${label} of type ${typeID}.`);
       }
-      const finalBayCount = itemStore.listCharacterItems(bot.characterID, {
-        locationID: shipID,
-        flagID: itemStore.ITEM_FLAGS.FIGHTER_BAY,
-      }).filter((item) => Number(item.typeID) === Number(typeID))
-        .reduce((total, item) => total + inventory.unitsOf(item), 0);
-      if (finalBayCount < count) return failFit("holding", `The ship has ${finalBayCount}/${count} fighters of type ${typeID}.`);
     }
     const requiredCargo = new Map();
     for (const typeID of operation.cargoTypeIDs || []) {
@@ -6720,14 +7142,16 @@ async function advanceUpgrade(operation, bot) {
       requiredCargo.set(Number(entry.typeID), (requiredCargo.get(Number(entry.typeID)) || 0) + Math.max(0, Math.trunc(Number(entry.quantity) || 0)));
     }
     for (const [typeID, count] of requiredCargo) {
-      let missing = Math.max(0, count - inventory.countCargo(bot, typeID));
+      const exactAmmo = savedAmmoTypes?.has(typeID);
+      const aboard = () => exactAmmo ? roundsOnTarget(typeID) : upgradeCargoUnits(bot, shipID, typeID);
+      let missing = Math.max(0, count - aboard());
       for (const stack of inventory.listHangar(bot, operation.marketStationID, typeID)) {
         if (!missing) break;
         const loaded = inventory.loadToCargo(bot, stack.itemID, missing);
         if (!loaded.success) {
           // A full hold (live 2026-12-06: 0 m³ free) held the pilot for good:
           // it flies with what it has; the charges stay in the hangar.
-          if (inventory.getCargoBayFree(bot) < 1) {
+          if (!exactAmmo && inventory.getCargoBayFree(bot) < 1) {
             record(operation, `No room in the hold for cargo ${typeID}; flying without the rest.`);
             missing = 0;
             break;
@@ -6736,7 +7160,10 @@ async function advanceUpgrade(operation, bot) {
         }
         missing -= Number(loaded.moved) || 0;
       }
-      const have = inventory.countCargo(bot, typeID);
+      const have = aboard();
+      if (exactAmmo && have < count) {
+        return failFit("holding", `The saved fit requires ${count} of ammunition ${typeID}; only ${have} aboard.`);
+      }
       if (have < count && inventory.getCargoBayFree(bot) < 1) continue;
       if (have < count) {
         // Short of charges or spares: a pilot flies with a partial load
@@ -6843,14 +7270,17 @@ async function advanceUpgrade(operation, bot) {
     if (finalOnlineFailures.length) {
       return failFit("holding", `${finalOnlineFailures.length} combat fit module(s) remain offline.`);
     }
-    // Rearm any dry turrets/launchers while docked before loading weapons.
-    try {
-      const rearmRt = require("./playerBotRearmRuntime");
-      if (rearmRt && typeof rearmRt.dryWeapons === "function" && rearmRt.dryWeapons(bot, shipID).length > 0) {
-        const rearmed = await rearmRt.rearm(bot);
-        if (rearmed && rearmed.rearmed) record(operation, rearmed.message);
-      }
-    } catch (_) { /* best-effort post-fit rearm */ }
+    // Independent rearm can charge the pilot outside the order. When ammo
+    // was explicitly requested, load only existing supplies below.
+    if (!savedAmmoTypes?.size) {
+      try {
+        const rearmRt = require("./playerBotRearmRuntime");
+        if (rearmRt && typeof rearmRt.dryWeapons === "function" && rearmRt.dryWeapons(bot, shipID).length > 0) {
+          const rearmed = await rearmRt.rearm(bot);
+          if (rearmed && rearmed.rearmed) record(operation, rearmed.message);
+        }
+      } catch (_) { /* best-effort post-fit rearm */ }
+    }
     if (
       operation.replenishOnly === true &&
       fittedNow === 0 &&
@@ -6932,12 +7362,26 @@ function startShipUpgrade(botQuery, role = "mining", options = {}) {
     allowIndependentIndustryReview: options.autonomous === true && options.industryReviewFallback === true,
   });
   if (refusal) return { success: false, message: refusal };
+  if (options.autonomous === true && options.capsuleRecovery !== true) {
+    // A completed fleet-duty row can be waiting for its FC's refit. Guard
+    // stale director plans and other autonomous callers before any funding.
+    let fleets;
+    try { fleets = require("./playerBotFleetCommandRuntime"); } catch (_) { /* optional fleet service */ }
+    try {
+      if (fleets?.hasAssignedFleetFit?.(bot.characterID)) {
+        return { success: false, deferred: true, message: "The fleet commander assigned a saved fit." };
+      }
+    } catch (_) {
+      return { success: false, deferred: true, message: "Could not verify fleet duty. Retrying later." };
+    }
+  }
   const rung = skillCompatibleUpgradeRung(bot, options.rung || nextShipUpgrade(bot, role));
   if (!rung) return { success: false, message: `${bot.characterName} already flies the best ship on the ${role} upgrade ladder.` };
   const walletMod = require("../account/walletState");
   let balance = Number(walletMod.getCharacterWallet(bot.characterID)?.balance) || 0;
   let initialStage = "to-market";
   let targetMarketStationID = normalizePositiveInteger(options.marketStationID) || 0;
+  const dashboardUpgrade = dashboardUpgradeSelection(rung, options);
   if (rung.replenishOnly === true) {
     const startChar = getCharacterRecord(bot.characterID) || {};
     const dockedAt = normalizePositiveInteger(startChar.stationID || startChar.structureID);
@@ -6946,16 +7390,64 @@ function startShipUpgrade(botQuery, role = "mining", options = {}) {
       initialStage = "board";
     }
   }
-  if (!targetMarketStationID) targetMarketStationID = findUpgradeMarketStation(bot, rung);
-  const requiredBalance = initialStage === "board" ? 0 : getRequiredUpgradeBalance(rung, bot, targetMarketStationID);
-  const explicitMaxSpend = Number(options.maxSpend) > 0 && options.capsuleRecovery !== true;
+  const marketPlan = {};
+  if (options.marketPlan?.identity && options.autonomous === true) {
+    // The capacity reservation was made for one station. If the pilot, ship,
+    // loadout, permissions or supply changed, reconsider next pass before
+    // spending, transferring funds or installing a different destination.
+    const checked = findUpgradeMarketStation(bot, rung, null, {
+      ...options, planning: true, marketPlan, skipLocal: options.marketPlan.timedOut === true,
+    });
+    if (!checked || checked !== targetMarketStationID || marketPlan.identity !== options.marketPlan.identity ||
+        marketPlan.localNeedsKey !== options.marketPlan.localNeedsKey) {
+      return { success: false, deferred: true, deferredUpgradeMarket: true,
+        message: "Upgrade market plan changed or is still warming. Retrying next pass." };
+    }
+  } else if (!targetMarketStationID) {
+    targetMarketStationID = findUpgradeMarketStation(bot, rung, null, {
+      autonomous: options.autonomous === true, fleetDutyCommanderID: options.fleetDutyCommanderID,
+      dashboardUpgrade, maxSpend: options.maxSpend, marketPlan,
+    });
+    if (!targetMarketStationID) return { success: false, deferred: true, message: "No eligible upgrade berth." };
+  }
+  const estimate = {};
+  let requiredBalance = initialStage === "board" ? 0 :
+    getRequiredUpgradeBalance(rung, bot, targetMarketStationID, false, estimate);
+  const explicitMaxSpend = options.maxSpend != null && options.capsuleRecovery !== true;
+  if (explicitMaxSpend && (!Number.isFinite(Number(options.maxSpend)) || Number(options.maxSpend) < 0 ||
+      (Number(options.maxSpend) === 0 && (requiredBalance > 0 || estimate.missing?.length)))) {
+    return { success: false, message: "The specified limit does not permit a purchase." };
+  }
+  if (rung.replenishOnly && estimate.unpriced && !explicitMaxSpend) {
+    // Only the freshly validated quote for this exact shortage can replace missing references.
+    if (marketPlan.localCost && marketPlan.localNeedsKey === JSON.stringify(normalizedUpgradeNeeds(estimate.missing))) {
+      requiredBalance = marketPlan.localCost / 100;
+    } else if (!requiredBalance) {
+      return { success: false, deferred: true, message: "No price for the missing supplies." };
+    }
+  }
+  if (marketPlan.localCost && !explicitMaxSpend && Math.round(requiredBalance * 100) < marketPlan.localCost) {
+    return { success: false, message: "Local upgrade quote exceeds the calculated purchase budget." };
+  }
+  // Do not borrow to cover a price buffer when this pilot can already pay
+  // the verified local quote, or to fund more than an explicit refill cap.
+  if (rung.replenishOnly && explicitMaxSpend) {
+    requiredBalance = Math.min(requiredBalance, Number(options.maxSpend));
+  } else if (rung.replenishOnly && marketPlan.localCost && Math.round(balance * 100) >= marketPlan.localCost) {
+    requiredBalance = Math.min(requiredBalance, balance);
+  }
   const eligibleAllowance = (rung.doctrine || rung.replenishOnly === true) ? corpShipAllowance(bot) : 0;
   if (balance + eligibleAllowance < requiredBalance && !options.force && !(explicitMaxSpend && balance >= Number(options.maxSpend))) {
     return { success: false, message: `${bot.characterName} needs ${requiredBalance.toLocaleString("en-US")} ISK for a ${rung.name}; current balance is ${balance.toFixed(2)} ISK.` };
   }
   if ((rung.doctrine || rung.replenishOnly === true) && balance < requiredBalance) {
+    // Loading happens after the order is saved. Waiting here for departure
+    // stock to move would prevent the pilot from ever loading it.
     const issueTarget = rung.replenishOnly === true ? requiredBalance : Math.max(Number(rung.minBalance) || 0, requiredBalance);
     const issued = issueCorpShipFunds(bot, issueTarget);
+    if (rung.replenishOnly && pendingCorpShipIssues.has(Number(bot.characterID))) {
+      return { success: false, deferred: true, message: "Waiting for the corporation's refill payment." };
+    }
     if (issued) {
       balance = Number(walletMod.getCharacterWallet(bot.characterID)?.balance) || (balance + issued);
       require("../../utils/logger").info(`[PlayerBots] ${bot.characterName}'s corporation issued ${issued.toLocaleString("en-US")} ISK toward ${rung.name}.`);
@@ -6965,6 +7457,9 @@ function startShipUpgrade(botQuery, role = "mining", options = {}) {
     ? (options.capsuleRecovery === true ? Math.max(Number(options.maxSpend), requiredBalance) : Number(options.maxSpend))
     : requiredBalance;
   const maxSpend = Math.min(balance, requestedSpend);
+  if (rung.replenishOnly && estimate.missing?.length && Math.round(maxSpend * 100) <= 0) {
+    return { success: false, deferred: true, message: "Waiting for funds to buy missing supplies." };
+  }
   if (balance < requiredBalance && !options.force && !(explicitMaxSpend && balance >= Number(options.maxSpend))) {
     return { success: false, message: `${bot.characterName} needs ${requiredBalance.toLocaleString("en-US")} ISK for a ${rung.name}; current balance is ${balance.toFixed(2)} ISK.` };
   }
@@ -6988,6 +7483,7 @@ function startShipUpgrade(botQuery, role = "mining", options = {}) {
     pending: null,
     newShipID: null,
     autonomous: options.autonomous === true,
+    ...(dashboardUpgrade ? { dashboardUpgrade: true } : {}),
     ...(rung.progressionFit ? {
       progressionFit: true,
       reviewedFitID: rung.id,
@@ -7052,8 +7548,11 @@ function startSavedFitting(botQuery, fittingID, requesterSession, requestedMaxSp
   const planned = require("./playerBotFitPlanner").buildFitPlan(saved);
   if (!planned.success) return planned;
   const plan = planned.plan;
+  // Keep the saved slots on the skill check and quote alike. The ladder's
+  // fallback modules cannot satisfy the requirements of an exact fitting.
   const rung = {
     hullTypeID: plan.shipTypeID,
+    fitSlotPlan: plan.fitSlotPlan,
     moduleTypeIDs: plan.moduleTypeIDs,
     droneTypeIDs: plan.droneTypeIDs,
     fighterTypeIDs: plan.fighterTypeIDs,
@@ -7063,6 +7562,9 @@ function startSavedFitting(botQuery, fittingID, requesterSession, requestedMaxSp
     return { success: false, message: `${bot.characterName} is missing trained skills required by ${saved.name}; no items were bought or moved.` };
   }
 
+  if (requestedMaxSpend != null && (!Number.isFinite(Number(requestedMaxSpend)) || !(Number(requestedMaxSpend) > 0))) {
+    return { success: false, message: "A saved fitting purchase requires a positive spending limit." };
+  }
   // A fleet commander's fit: the corporation helps pay, as for doctrine ships.
   if (options.corpHelp === true) {
     try {
@@ -7076,6 +7578,16 @@ function startSavedFitting(botQuery, fittingID, requesterSession, requestedMaxSp
   const spendable = Math.max(0, balance - protectedCapital);
   const requestedCap = Number(requestedMaxSpend) > 0 ? Number(requestedMaxSpend) : spendable;
   const maxSpend = Math.min(spendable, requestedCap);
+  // Chat and fleet callers checked control before dispatch. A fleet order
+  // can lack a live session on retry. A contradictory identity gets no new
+  // priority. Price the whole kit against the pilot's final spend ceiling.
+  const commanderID = normalizePositiveInteger(options.fleetDutyCommanderID);
+  const issuerID = normalizePositiveInteger(requesterID || requesterSession?.charID);
+  const assigned = commanderID ? !requesterSession || issuerID === commanderID : issuerID > 0;
+  const marketStationID = assigned
+    ? findUpgradeMarketStation(bot, rung, null, { purpose: SAVED_FIT_MARKET, maxSpend })
+    : findUpgradeMarketStation(bot, rung);
+  if (assigned && marketStationID === null) return { success: false, message: "No market quote for the saved fitting." };
   const operation = baseOperation("fit", bot, {
     stage: "to-market",
     role: "saved-fitting",
@@ -7090,15 +7602,13 @@ function startSavedFitting(botQuery, fittingID, requesterSession, requestedMaxSp
     fighterTypeIDs: [...plan.fighterTypeIDs],
     fitCargoPlan: plan.cargoPlan.map((entry) => ({ ...entry })),
     cargoTypeIDs: [],
-    marketStationID: findUpgradeMarketStation(bot, rung),
+    marketStationID,
     maxSpend: Math.round(maxSpend * 100) / 100,
     spent: 0,
     pending: null,
     newShipID: null,
     autonomous: false,
-    ...(normalizePositiveInteger(options.fleetDutyCommanderID)
-      ? { fleetDutyCommanderID: normalizePositiveInteger(options.fleetDutyCommanderID) }
-      : {}),
+    ...(commanderID ? { fleetDutyCommanderID: commanderID } : {}),
   });
   record(operation, `Preparing saved fitting ${saved.name} (${numericFittingID}) at ${operation.marketStationID}; spend limit ${operation.maxSpend.toFixed(2)} ISK with ${protectedCapital.toFixed(2)} ISK starting capital protected.`);
   saveOperation(operation);
@@ -8847,8 +9357,11 @@ function assertCanStart(bot, options = {}) {
       require("./playerBotLocalDefenseAdapter").hasLease(bot.characterID))
     return "The pilot is completing a step or emergency handoff.";
   const current = getOperation(bot.characterID);
+  // A blocked refill no longer advances. Keep its resume data and cooldown,
+  // but let the pilot take other work once all purchases are resolved.
   if (current && current.kind === "upgrade" && current.resumeCombat &&
-      !["stopped", "completed"].includes(current.status)) {
+      !["stopped", "completed"].includes(current.status) &&
+      (current.status !== "blocked" || current.pendingBuyOrder)) {
     return `${bot.characterName} is replenishing its combat fit to resume ${current.resumeCombat.siteLabel || "the active anomaly"}; resolve or stop that operation first.`;
   }
   if (current && (["active", "holding", "review"].includes(current.status) || current.pending ||
@@ -10374,6 +10887,8 @@ async function requestThreatRetreatDurable(characterID, attackerEntityID, reason
 function stopOperation(botQuery) {
   const bot = getPlayerBots().resolveBot(botQuery);
   if (!bot) return { success: false, message: `No unique playerbot found with that name: ${botQuery}.` };
+  // A first plan can still be waiting before an operation exists.
+  localUpgradeWaits.delete(Number(bot.characterID));
   if (!interruptions.isApplying(bot.characterID) && interruptions.isBusy(bot.characterID)) {
     queueInterruption(bot.characterID, { kind: "stop" });
     return { success: true, queued: true, message: "Stop recorded; the current committed action will settle before stopping." };
@@ -10559,21 +11074,22 @@ function startCapsuleRecovery(botQuery, options = {}) {
 
   let marketStationID = 0;
   let plannedStation = undefined;
+  const marketPlan = {};
+  const planOptions = { autonomous: options.autonomous === true, maxSpend: requiredRecoveryBalance, marketPlan };
   if (options && typeof options.planMarketStation === "function") {
-    plannedStation = options.planMarketStation(bot, rung);
+    plannedStation = options.planMarketStation(bot, rung, planOptions);
   } else {
     try {
       const director = require("./playerBotDirectorRuntime");
       if (director && typeof director.planDirectorUpgradeStation === "function") {
-        plannedStation = director.planDirectorUpgradeStation(bot, rung, module.exports);
+        plannedStation = director.planDirectorUpgradeStation(bot, rung, module.exports, planOptions);
       }
     } catch (_) { plannedStation = undefined; }
     if (plannedStation === undefined) {
       let economyForRecovery = null;
       try { economyForRecovery = require("./playerBotEconomyRuntime"); } catch (_) { economyForRecovery = null; }
       if (economyForRecovery && typeof economyForRecovery.getUpgradePlanningCandidates === "function") {
-        const plannedCandidates = economyForRecovery.getUpgradePlanningCandidates(getUpgradePackageNeeds(rung));
-        plannedStation = plannedCandidates === null ? null : findUpgradeMarketStation(bot, rung, plannedCandidates);
+        plannedStation = findUpgradeMarketStation(bot, rung, null, { ...planOptions, planning: true });
       }
     }
   }
@@ -10582,8 +11098,8 @@ function startCapsuleRecovery(botQuery, options = {}) {
       message: `${bot.characterName}'s capsule recovery market station snapshot is warming; retrying next pass.` };
   }
   marketStationID = normalizePositiveInteger(plannedStation) ||
-    findCapsuleRecoveryStation(bot, rung) ||
-    findUpgradeMarketStation(bot, rung);
+    (planOptions.autonomous ? findUpgradeMarketStation(bot, rung, null, { ...planOptions, planning: true }) :
+      findCapsuleRecoveryStation(bot, rung) || findUpgradeMarketStation(bot, rung));
   if (!normalizePositiveInteger(marketStationID)) {
     return { success: false, deferred: true,
       message: `${bot.characterName} has no reachable non-Jita market for the ${rung.name} recovery hull.` };
@@ -10592,6 +11108,7 @@ function startCapsuleRecovery(botQuery, options = {}) {
     autonomous: options.autonomous === true,
     capsuleRecovery: true,
     marketStationID,
+    marketPlan,
     maxSpend: requiredRecoveryBalance,
   });
   if (recovery.success) {
@@ -11340,6 +11857,10 @@ module.exports = {
     reset: () => unsellableStockCooldownUntil.clear(),
   },
   _testing: {
+    localUpgradeWaits,
+    LOCAL_UPGRADE_WAIT_MS,
+    LOCAL_UPGRADE_ADMISSION_MS,
+    startCombatReplenishment,
     canUseRung,
     canPickRung,
     fitsResources,
@@ -11445,6 +11966,7 @@ module.exports = {
   bestFlyableRung,
   canUseRung,
   findUpgradeMarketStation,
+  prepareUpgradeMarketNeeds,
   queueUpgradeForMarketCapacity,
   retargetUnpurchasedUpgrade,
   hasRoleShipFit,

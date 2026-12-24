@@ -297,7 +297,7 @@ test("the FC's fleet settings are saved per commander and checked", () => {
   assert.equal(stored.active, true);
   assert.equal(stored.fits.mining, 4242);
   assert.equal(stored.botIDs, null);
-  assert.equal(w.runtime.isEnrolled(BOT), false, "enrolment is settled by the next reconcile");
+  assert.equal(w.runtime.isEnrolled(BOT), true, "the saved fit reserves selected pilots before the first reconcile");
   w.runtime.reconcile();
   assert.equal(w.runtime.isEnrolled(BOT), true);
   assert.equal(w.runtime.isEnrolled(BOT2), true);

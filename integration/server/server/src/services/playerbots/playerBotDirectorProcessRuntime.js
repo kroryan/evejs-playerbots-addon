@@ -248,8 +248,16 @@ function aggregates() {
   return lastAggregates;
 }
 
+// Both checkpoints run in the game process. Worker plans can outlive the
+// fleet selection they were computed against.
+function assignedFleetFitIDs() {
+  try { return require("./playerBotFleetCommandRuntime").assignedFleetFitIDs(); }
+  catch (_) { return new Set(); }
+}
+
 function buildSnapshot(now = Date.now()) {
   const bots = roster();
+  const assignedFits = assignedFleetFitIDs();
   const entries = deps.director().listActiveWorkEntries();
   const working = new Set(entries.map((entry) => positive(entry.characterID)));
   let humanControlled = new Set();
@@ -286,7 +294,7 @@ function buildSnapshot(now = Date.now()) {
       busy[specialty] = (busy[specialty] || 0) + 1;
       continue;
     }
-    if (bot.status === "paused" || bot.autonomyPaused === true || humanControlled.has(id)) continue;
+    if (bot.status === "paused" || bot.autonomyPaused === true || humanControlled.has(id) || assignedFits.has(id)) continue;
     const near = nearPlayer(id);
     // Pilots keep human hours (playerBotOnlineCurveRuntime): outside its
     // play hours an idle pilot starts nothing new, unless a player is near.
@@ -358,7 +366,8 @@ function buildSnapshot(now = Date.now()) {
   for (const entry of entries) {
     if (release.length >= RELEASE_PER_TICK) break;
     const id = positive(entry.characterID);
-    if (humanControlled.has(id) || !offJobForFighter(specialtyOf.get(id), entry)) continue;
+    if (humanControlled.has(id) || (assignedFits.has(id) && entry.kind === "fit") ||
+        !offJobForFighter(specialtyOf.get(id), entry)) continue;
     if (release.some((row) => row.id === id)) continue;
     const work = entry.work || {};
     // An installed build or a cargo already bought finishes first.
@@ -551,8 +560,13 @@ async function execute(ids) {
   try {
     const all = roster();
     const byID = new Map(all.map((bot) => [positive(bot.characterID), bot]));
-    const bots = ids.map((id) => byID.get(id)).filter(Boolean);
     const reasons = new Map();
+    const assignedFits = assignedFleetFitIDs();
+    const bots = ids.filter((id) => {
+      if (!assignedFits.has(id)) return true;
+      reasons.set(id, "fleet commander assigned a saved fit");
+      return false;
+    }).map((id) => byID.get(id)).filter(Boolean);
     if (bots.length) {
       pass = await deps.director().runDirector(bots, {
         allBots: all,

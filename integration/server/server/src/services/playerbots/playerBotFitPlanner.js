@@ -37,8 +37,10 @@ function buildFitPlan(fittingRecord) {
   const usedFlags = new Set();
   let cargoUnits = 0;
   let bayUnits = 0;
-  const hullCapacity = Math.max(0, Number(fitting.getTypeAttributeValue(shipTypeID, "capacity")) || 0);
-  let remainingCargoVolume = hullCapacity;
+  // Some SDEs expose the base hold only on the inventory type. A real
+  // dogma capacity of zero still takes precedence over the inventory value.
+  const capacity = Number(fitting.getTypeAttributeValue(shipTypeID, "capacity") ?? shipType.capacity);
+  let remainingCargoVolume = Number.isFinite(capacity) ? Math.max(0, capacity) : 0;
 
   for (const row of rows) {
     const typeID = Math.trunc(Number(row && row[0]) || 0);
