@@ -704,8 +704,8 @@
     "server/src/services/playerbots/playerBotCombatRangeRuntime.js": {
       "baseSha256": null,
       "subsystem": "playerbots-core",
-      "sourceSha256": "dfdbd3ba2e3d7c2bd73478a21feb19c585b4254c273c986ac52963140509170b",
-      "overlaySha256": "dfdbd3ba2e3d7c2bd73478a21feb19c585b4254c273c986ac52963140509170b"
+      "sourceSha256": "25c71d17fe2cad5f3f28f914d2333e82d40cd575de42cb8aeefd5611583ad931",
+      "overlaySha256": "25c71d17fe2cad5f3f28f914d2333e82d40cd575de42cb8aeefd5611583ad931"
     },
     "server/src/services/playerbots/playerBotCombatRuntime.js": {
       "baseSha256": null,

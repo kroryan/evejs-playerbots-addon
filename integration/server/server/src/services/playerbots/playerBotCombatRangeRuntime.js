@@ -45,9 +45,29 @@ function trimByAgeAndSize(map, maxAgeMs, now = Date.now(), maxSize = MAX_CACHE_E
   while (map.size > maxSize) map.delete(map.keys().next().value);
 }
 
-function requestLoad(bot, session, shipID, module, option) {
-  if (!dogma) dogma = new (require("../dogma/dogmaService"))();
-  dogma.Handle_LoadAmmo([shipID, [positive(module.itemID)], [option.chargeItemID], shipID], session);
+function dogmaService() {
+  return dogma ||= new (require("../dogma/dogmaService"))();
+}
+
+function weaponBank(shipID, moduleID) {
+  return dogmaService()._expandGroupedModuleIDs?.(shipID, [moduleID]) || [moduleID];
+}
+
+function requestLoad(bot, session, shipID, modules, option, stacks = null) {
+  if (stacks) {
+    // Dogma expands a bank even when given only one of its guns. Leave a
+    // mixed bank alone if loading it would touch a loaded or pending gun.
+    const eligible = new Set(modules.map((item) => positive(item.itemID)));
+    modules = modules.filter((item) => weaponBank(shipID, positive(item.itemID)).every((id) => eligible.has(id)));
+    if (!modules.length) return 0;
+  }
+  const sources = modules.length > 1 ? stacks : [option.chargeItemID];
+  dogmaService().Handle_LoadAmmo([shipID, modules.map((item) => positive(item.itemID)), sources, shipID], session);
+  for (const module of modules) trackLoad(bot, shipID, module, option);
+  return modules.length;
+}
+
+function trackLoad(bot, shipID, module, option) {
   const now = Date.now();
   loads.set(positive(module.itemID), { chargeTypeID: option.chargeTypeID, at: now, characterID: positive(bot.characterID), shipID, flagID: module.flagID });
   trimByAgeAndSize(loads, LOAD_CHECK_MS * 2, now);
@@ -215,7 +235,7 @@ function profile(bot, shipID, entity = null) {
 }
 
 // Charges in the cargo a weapon can load, with their reach and damage.
-function ammoOptions(bot, shipID, module, ship = null) {
+function ammoOptions(bot, shipID, module, ship = null, stacks = null) {
   const store = deps.itemStore();
   const fitting = deps.fitting();
   const snapshot = ship || snapshotFor(bot, shipID);
@@ -228,12 +248,16 @@ function ammoOptions(bot, shipID, module, ship = null) {
   const options = [];
   for (const charge of cargo) {
     const typeID = positive(charge && charge.typeID);
+    if (stacks && typeID) {
+      if (!stacks.has(typeID)) stacks.set(typeID, []);
+      stacks.get(typeID).push(positive(charge.itemID));
+    }
     if (!typeID || seen.has(typeID)) continue;
     let compatible = false;
     try { compatible = fitting.isChargeCompatibleWithModule(positive(module.typeID), typeID); } catch (_) { compatible = false; }
     if (!compatible) continue;
     seen.add(typeID);
-    if (isBadCharge(module.itemID, typeID)) continue;
+    if (!stacks && isBadCharge(module.itemID, typeID)) continue;
     const stats = weaponStats(bot, snapshot, module, charge);
     if (stats && stats.reach > 0) options.push({ chargeItemID: positive(charge.itemID), chargeTypeID: typeID, range: stats.reach, dps: stats.dps });
   }
@@ -275,7 +299,9 @@ function pickAmmo(bot, attached, distance) {
   for (const weapon of current.weapons) {
     if (weapon.missile) continue;
     const module = modules.find((item) => positive(item.itemID) === weapon.moduleID);
-    if (!module) continue;
+    // A profile can preview cargo ammunition for an empty gun. That
+    // preview must never turn a refused group load into a single-gun swap.
+    if (!module || !loadedCharge(bot, shipID, module)) continue;
     const best = chooseCharge(ammoOptions(bot, shipID, module, ship), want);
     if (!best || best.chargeTypeID === weapon.chargeTypeID) continue;
     // Swap only for a real gain: it reaches when the loaded one does not,
@@ -283,9 +309,18 @@ function pickAmmo(bot, attached, distance) {
     const loadedReaches = weapon.reach >= want;
     if (loadedReaches && best.dps < weapon.dps * 1.15) continue;
     if (!loadedReaches && best.range <= weapon.reach) continue;
-    if (checkLoads(bot).has(weapon.moduleID)) continue; // a swap is already on its way
+    const waiting = checkLoads(bot);
+    if (waiting.has(weapon.moduleID)) continue;
     try {
-      requestLoad(bot, attached.session, shipID, module, best);
+      // A range swap also expands to the whole bank, including siblings
+      // that were just excluded from the empty-weapon pass.
+      const bank = weaponBank(shipID, weapon.moduleID);
+      if (bank.length > 1 && bank.some((id) => {
+        if (id === weapon.moduleID) return false;
+        const member = modules.find((item) => positive(item.itemID) === id);
+        return !member || waiting.has(id) || !loadedCharge(bot, shipID, member);
+      })) continue;
+      requestLoad(bot, attached.session, shipID, [module], best);
       swapped += 1;
     } catch (_) { /* the next pass retries */ }
   }
@@ -303,26 +338,41 @@ function pickAmmo(bot, attached, distance) {
 function loadEmptyWeapons(bot, session, shipID, distance = 15_000) {
   if (!bot || !session || !positive(shipID)) return 0;
   const characterID = positive(bot.characterID);
-  // Built for the first empty weapon only: most calls find every weapon loaded,
-  // and a snapshot costs ~13 ms.
-  let ship;
   const modules = (deps.fitting().getFittedModuleItems(characterID, positive(shipID)) || [])
     .filter((module) => isWeapon(positive(module.typeID)));
   let loaded = 0;
   const waiting = checkLoads(bot);
-  const groups = new Map(); // one stack per charge type for each weapon kind
+  const groups = new Map();
   for (const module of modules) {
-    if (waiting.has(positive(module.itemID)) || loadedCharge(bot, positive(shipID), module)) continue;
-    if (ship === undefined) ship = snapshotFor(bot, positive(shipID));
-    if (!ship) return 0;
-    const key = positive(module.typeID);
-    if (!groups.has(key)) groups.set(key, chooseCharge(ammoOptions(bot, positive(shipID), module, ship), distance));
-    const best = groups.get(key);
-    if (!best) continue;
+    if (waiting.has(positive(module.itemID))) continue;
     try {
-      requestLoad(bot, session, positive(shipID), module, best);
-      loaded += 1;
-    } catch (_) { /* tried again next time */ }
+      if (deps.fitting().getLoadedChargeByFlag(characterID, positive(shipID), module.flagID)) continue;
+    } catch (_) { continue; } // Unknown is not empty.
+    const key = positive(module.typeID);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(module);
+  }
+  // Preserve the no-snapshot fast path for loaded and pending weapons.
+  if (!groups.size) return 0;
+  const ship = snapshotFor(bot, positive(shipID));
+  if (!ship) return 0;
+  // Let Dogma share the reserve in one call. Refresh the cargo between
+  // weapon types, and apply charge failures to the affected gun only.
+  for (const weapons of groups.values()) {
+    const stacks = new Map();
+    const options = ammoOptions(bot, positive(shipID), weapons[0], ship, stacks);
+    const batches = new Map();
+    for (const module of weapons) {
+      const best = chooseCharge(options.filter((option) => !isBadCharge(module.itemID, option.chargeTypeID)), distance);
+      if (!best) continue;
+      if (!batches.has(best)) batches.set(best, []);
+      batches.get(best).push(module);
+    }
+    for (const [best, batch] of batches) {
+      try {
+        loaded += requestLoad(bot, session, positive(shipID), batch, best, stacks.get(best.chargeTypeID));
+      } catch (_) { /* tried again next time */ }
+    }
   }
   if (loaded) profiles.delete(`${characterID}:${positive(shipID)}`);
   return loaded;
